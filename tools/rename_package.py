@@ -306,6 +306,35 @@ def verify(apk: Path, expected: str, aapt2: str) -> None:
     log(f'verified: package={got} label={label.group(1) if label else "?"}')
 
 
+def dex_needs_rewrite(apk: Path, old: str) -> bool:
+    """Whether the dex files mention the package id at all.
+
+    Many apps keep the package id out of their code -- the manifest is the
+    only place it appears. Those apps can be decoded with apktool's
+    "keep the dex as it is" mode, which skips the whole smali round trip.
+
+    That matters for more than speed. A packer often copies the same dex
+    into several files and renames the classes to single letters; apktool
+    cannot assemble those, because the same class name shows up in more
+    than one dex. Skipping the smali step sidesteps that entirely.
+    """
+    needle = old.encode()
+    try:
+        with zipfile.ZipFile(apk) as z:
+            for name in z.namelist():
+                if not name.endswith('.dex'):
+                    continue
+                try:
+                    blob = z.read(name)
+                except (KeyError, RuntimeError, zipfile.BadZipFile):
+                    continue
+                if needle in blob:
+                    return True
+    except (OSError, zipfile.BadZipFile):
+        return True
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -332,8 +361,29 @@ def main() -> int:
     if decoded.exists():
         shutil.rmtree(decoded)
     log('decoding...')
-    subprocess.run(['java', '-jar', str(args.apktool), 'd', '-f', '-o', str(decoded),
-                    str(args.apk)], check=True)
+    # Only round-trip the code through smali when the code actually has to
+    # change. Otherwise the original dex files are copied over untouched,
+    # which is faster and works on apps whose dex files apktool cannot
+    # assemble.
+    keep_dex = not dex_needs_rewrite(args.apk, old)
+    decode_cmd = ['java', '-jar', str(args.apktool), 'd', '-f']
+    if keep_dex:
+        decode_cmd.append('-s')
+        log('the code does not mention the package id -- keeping the dex as it is')
+    decode_cmd += ['-o', str(decoded), str(args.apk)]
+
+    try:
+        subprocess.run(decode_cmd, check=True)
+    except subprocess.CalledProcessError:
+        # Some packers break the binary manifest on purpose so that a
+        # normal tool cannot read it. Put it back together and try again.
+        repaired = work / 'repaired.apk'
+        log('the manifest could not be decoded -- trying to repair it')
+        subprocess.run([sys.executable, str(Path(__file__).with_name('fix_axml.py')),
+                        str(args.apk), str(repaired)], check=True)
+        retry = list(decode_cmd)
+        retry[-1] = str(repaired)
+        subprocess.run(retry, check=True)
 
     renamed = fix_illegal_resource_names(decoded)
     for item in renamed:

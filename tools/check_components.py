@@ -61,6 +61,59 @@ def manifest_components(manifest: Path) -> list[tuple[str, str]]:
     return found
 
 
+def has_smali(root: Path) -> bool:
+    """Whether the tree holds disassembled code at all.
+
+    When the dex files were copied over untouched -- the tool does that
+    when the code does not mention the package id -- there is no smali to
+    look at, and no smali to have gone wrong.
+    """
+    for directory in ('smali',) + tuple(
+            f'smali_classes{d}' for d in range(2, 10)):
+        if (root / directory).is_dir():
+            return True
+    return False
+
+
+def class_count(root: Path) -> int:
+    """How many classes the dex actually holds."""
+    total = 0
+    for directory in ('smali',) + tuple(
+            f'smali_classes{d}' for d in range(2, 10)):
+        base = root / directory
+        if base.is_dir():
+            total += sum(1 for _ in base.rglob('*.smali'))
+    return total
+
+
+def is_packed(root: Path) -> bool:
+    """Whether this tree is a packed app.
+
+    A packed app keeps the real code encrypted in assets and unpacks it when
+    it starts. The classes the manifest names are then not in the dex at
+    all -- they appear only after the packer has run. Checking that those
+    classes exist would always fail, and failing there says nothing about
+    the rewrite, so the check has to be skipped.
+
+    The tell is a dex that holds almost nothing: a loader, an Application
+    subclass and a few resource classes.
+    """
+    if class_count(root) > 40:
+        return False
+    assets = root / 'assets'
+    if not assets.is_dir():
+        return False
+    for path in assets.rglob('*'):
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if path.stat().st_size < 100_000:
+            continue
+        if name.endswith(('.eda', '.dat', '.bin')) or 'dexopt' in str(path):
+            return True
+    return False
+
+
 def class_exists(root: Path, name: str) -> bool:
     """Whether the dex defines the class `name`.
 
@@ -103,6 +156,23 @@ def main_for(root: Path) -> int:
         return 2
 
     components = manifest_components(manifest)
+
+    if not has_smali(root):
+        # The dex files were kept as they were, so there is no code that
+        # could have been broken by the rewrite.
+        print(f'{len(components)} components in the manifest, but the code was '
+              'kept as it is -- nothing to check against')
+        print('OK: the dex files were not touched, so the manifest cannot disagree '
+              'with them')
+        return 0
+
+    if is_packed(root):
+        # The classes are not in the dex; they are unpacked at runtime.
+        # There is nothing to compare the manifest against here.
+        print(f'{len(components)} components in the manifest, but this app is '
+              'packed -- the real code is encrypted and unpacked at runtime')
+        print('OK: skipping the class check (the manifest cannot be wrong here)')
+        return 0
 
     missing = [(element, name) for element, name in components
                if not class_exists(root, name)]

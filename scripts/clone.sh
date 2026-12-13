@@ -10,9 +10,19 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="$HERE/tools"
 
-APK=""; NAME=""; NEW_ID=""; OUT_DIR="$HERE/out"; WORK=""
+APK=""; NAME=""; NEW_ID=""; OUT_DIR=""; WORK=""
 KEYSTORE="$HOME/.dsh/apk-clone/clone.jks"; KS_PASS="${APK_CLONE_KS_PASS:-apkclone}"
 KEEP_WORK=0
+
+# Where the finished APK lands. On a phone the point of the whole thing is
+# that the file ends up somewhere the user can tap, so it goes to the
+# download folder rather than staying inside the checkout.
+PHONE_OUT="${APK_CLONE_OUT_DIR:-/sdcard/Download/apk-clone}"
+if [ -d /sdcard/Download ]; then
+  OUT_DIR="$PHONE_OUT"
+else
+  OUT_DIR="$HERE/out"
+fi
 
 usage() {
   cat <<'EOF'
@@ -21,7 +31,8 @@ Usage: clone.sh --apk <file.apk> --name "<label>" --id <new.package.id>
   --apk    source APK to clone
   --name   label shown under the app icon
   --id     new application id (must differ from the source)
-  --out    output directory (default: ./out)
+  --out    output directory (default: /sdcard/Download/apk-clone on a phone,
+           ./out elsewhere)
   --work   work directory (default: a temp dir next to the output)
   --ks     keystore path (default: ~/.dsh/apk-clone/clone.jks)
   --keep   keep the work directory
@@ -98,7 +109,18 @@ apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_P
 
 FINAL="$OUT_DIR/$(basename "${APK%.*}")-$(basename "$NEW_ID").apk"
 cp "$WORK/signed.apk" "$FINAL"
-echo "==> done: $FINAL"
+
+cat <<EOF
+
+==> done
+
+    分身安装包: $FINAL
+    图标名称:   $NAME
+    包名:       $NEW_ID
+    大小:       $(stat -c%s "$FINAL") 字节
+
+    装法: 用手机的文件管理器打开上面这个文件，点「安装」。
+EOF
 
 apksigner verify --print-certs "$FINAL" | head -4
 [[ "$KEEP_WORK" -eq 1 ]] || rm -rf "$WORK"

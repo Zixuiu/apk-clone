@@ -27,13 +27,37 @@ scripts/clone.sh --apk app.apk --name "分身版" --id com.example.myclone
 
 ## 怎么用
 
-### 一条命令
+### 一条命令：给个名字，拿到分身
 
 ```bash
-scripts/clone.sh --apk /path/to/app.apk --name "分身版" --id com.example.myclone
+scripts/make_clone.sh --name "夸克"
 ```
 
-产物在 `./out/`，已对齐并用本地密钥签好名。
+它会自己在手机存储里找到那个 App、挑一个没被占用的新包名、改包名、改图标名、
+对齐、签名，最后把分身 APK 放到 **`/sdcard/Download/apk-clone/`** 并告诉你文件在哪。
+
+用包名也行：
+
+```bash
+scripts/make_clone.sh --package com.example.app
+```
+
+或者直接给 APK 文件：
+
+```bash
+scripts/make_clone.sh --apk /path/to/app.apk
+```
+
+新包名默认是 `<原包名>.clone`，撞了就 `.clone2`、`.clone3` 这样往上加。
+
+### 看看设备上有哪些 App
+
+```bash
+python3 tools/find_apk.py --list
+```
+
+文件名叫什么不要紧 —— 工具读的是 APK 里面的包名和图标名，所以 `app39.apk`
+这种随机名字也能认出来。
 
 ### 先检查能不能分身
 
@@ -41,8 +65,18 @@ scripts/clone.sh --apk /path/to/app.apk --name "分身版" --id com.example.mycl
 python3 tools/check_clonable.py /path/to/app.apk
 ```
 
-输出 `ok` / `warn` / `blocked`。`blocked` 表示这 App 有明显的完整性校验，改包名后
-大概率起不来 —— 这时候用系统的「应用分身」功能更合适。
+输出 `ok` / `warn` / `blocked`。`blocked` 表示这个 App 没法分身 —— 要么加了壳
+（真实代码加密、运行时才解开，解壳前会检查签名），要么有自校验。这时候用系统的
+「应用分身」功能更合适。
+
+### 底层命令
+
+```bash
+scripts/clone.sh --apk /path/to/app.apk --name "分身版" --id com.example.myclone
+```
+
+自己指定包名时的用法。产物同样落在 `/sdcard/Download/apk-clone/`（手机上），
+其它机器上落在 `./out/`。
 
 ## 装依赖
 
@@ -85,13 +119,16 @@ APK_CLONE_AAPT2=/path/to/aapt2 APK_CLONE_QEMU_PREFIX=/path/to/amd64-root tools/a
 
 | 文件 | 作用 |
 |------|------|
+| `scripts/make_clone.sh` | **主入口**：给个 App 名字，产出分身 |
+| `scripts/clone.sh` | 底层流程：改包名 → 改名 → 对齐 → 签名 |
+| `scripts/setup_toolchain.sh` | 装齐依赖（含 arm64 的 qemu 方案） |
+| `tools/find_apk.py` | 在设备上按包名或图标名找 APK |
 | `tools/rename_package.py` | 换包名：清单、资源、dex 里的字符串常量 |
-| `tools/check_clonable.py` | 静态检查这 App 有没有自校验 |
+| `tools/check_clonable.py` | 静态检查这 App 能不能分身（加壳、自校验） |
 | `tools/check_components.py` | 查 manifest 里的组件是否都还能找到对应的类 |
+| `tools/fix_axml.py` | 修被打乱的二进制 manifest |
 | `tools/set_label.py` | 改桌面图标下的名字 |
 | `tools/aapt2` | arm64 上用 qemu 跑 build-tools aapt2 的包装器 |
-| `scripts/clone.sh` | 串起全流程：改包名 → 改名 → 对齐 → 签名 |
-| `scripts/setup_toolchain.sh` | 装齐依赖（含 arm64 的 qemu 方案） |
 
 ## 实现要点
 
@@ -127,6 +164,26 @@ dex 里只有两类字符串跟着新包名走：**裸包名**（manifest 里也
 
 - 资源名以 `$` 开头在 aapt2 里非法。有些 App（含 Flutter 应用）会带这种资源，
   apktool 解出来是 `$name__0.xml`。必须改名，并同步改 `public.xml` 和所有引用。
+
+## 加固过的 App
+
+有些 App 会额外做些手脚，让打包工具不好使。三种情况，工具都有对应的处理。
+
+**清单被打乱。** 有种壳不加密代码，只把 `AndroidManifest.xml` 的二进制结构改一改：
+在真正的字符串池前面塞进一大块垃圾、把 chunk 类型改成非法值、在末尾追加随机字节。
+apktool 读到就报 `Could not decode XML`。`tools/fix_axml.py` 会把 chunk 链按格式
+要求重新排好（字符串池 → resource map → 命名空间 → 元素），垃圾块丢掉。
+
+**代码是加密的。** 这种壳把真实代码放在 assets 里加密，运行时才解开，而且解壳前
+会检查签名 —— 重新签名的分身一定起不来。`tools/check_clonable.py` 认得出来
+（dex 只有几 KB + assets 里有不透明的大块），会直接拒绝，而不是让你白等十分钟。
+
+**同一个 dex 复制成好几份，类名混淆成单个字母。** apktool 无法汇编这种代码：
+同一个类名出现在多个 dex 里，汇编时报 `has already been interned`。
+
+这种情况工具会**跳过 smali 这一步**：先扫一遍原始 dex，看包名到底有没有出现在代码里。
+没出现的话（多数 App 的包名只写在清单里），根本不用改代码，apktool 直接原样搬过去
+就行 —— 既快，又绕开了汇编不了的问题。
 
 ## 测试
 

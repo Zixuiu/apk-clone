@@ -41,6 +41,70 @@ PLAY_PROTECTION_HINTS = [
     b'\x00com.android.vending',
 ]
 
+# A packed app keeps the real code encrypted in assets and unpacks it at
+# runtime. The classes the manifest names are not in the dex at all, and the
+# packer usually checks the signature before it hands over the code. Such an
+# app cannot be cloned -- not by this tool and not by any other that has to
+# re-sign it.
+PACKER_ASSET_SUFFIXES = ('.eda', '.dat', '.bin', '.dex', '.so')
+
+
+def looks_packed(z: zipfile.ZipFile) -> tuple[bool, list[str]]:
+    """Whether the APK is a packed/protected build, and what gave it away.
+
+    A packed app keeps the real code encrypted in assets and unpacks it at
+    runtime. The classes the manifest names are not in the dex at all, and
+    the packer usually checks the signature before it hands over the code.
+    Such an app cannot be cloned -- not by this tool and not by any other
+    that has to re-sign it.
+
+    Two things have to be true together: the dex is far too small to hold
+    the app, and there is an opaque blob in assets where the real code
+    hides. A Flutter app also keeps its code out of the dex, but it puts it
+    in libapp.so where it can be read, and its dex is still megabytes big.
+    """
+    names = z.namelist()
+    reasons: list[str] = []
+
+    dex_names = [n for n in names if n.endswith('.dex')]
+    if not dex_names:
+        return True, ['the APK has no dex at all']
+
+    dex_size = 0
+    for n in dex_names:
+        try:
+            dex_size += z.getinfo(n).file_size
+        except KeyError:
+            pass
+
+    # A plain app's dex is megabytes. A packed app's is a few kilobytes:
+    # just a loader and an Application subclass.
+    if dex_size >= 1 * 1024 * 1024:
+        return False, []
+
+    reasons.append(f'the dex is only {dex_size} bytes -- the real code is not in it')
+
+    # An opaque blob in assets is where the packed code hides.
+    for n in names:
+        if not n.startswith('assets/'):
+            continue
+        base = n.rsplit('/', 1)[-1].lower()
+        if not base.endswith(PACKER_ASSET_SUFFIXES):
+            continue
+        if base.endswith(('.json', '.txt', '.xml', '.png', '.jpg', '.prof', '.profm')):
+            continue
+        info = z.getinfo(n)
+        if info.file_size > 100_000:
+            reasons.append(f'assets/{n.rsplit("/", 1)[-1]} ({info.file_size} bytes) '
+                           'looks like packed code')
+            break
+
+    if len(reasons) < 2:
+        # A tiny dex with nothing suspicious next to it is just a small app.
+        return False, []
+
+    return True, reasons
+
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
@@ -54,6 +118,8 @@ def scan(apk: Path) -> dict:
         'signing_block': False,
         'native_integrity': False,
         'uses_play': False,
+        'packed': False,
+        'packer_reasons': [],
     }
     with zipfile.ZipFile(apk) as z:
         names = z.namelist()
@@ -64,6 +130,10 @@ def scan(apk: Path) -> dict:
                     break
         if any(n.startswith('META-INF/') and n.endswith('.SF') for n in names):
             findings['signing_block'] = True
+
+        packed, packer_reasons = looks_packed(z)
+        findings['packed'] = packed
+        findings['packer_reasons'] = packer_reasons
 
         for n in names:
             if not (n.endswith('.dex') or n.startswith('lib/') and n.endswith('.so')):
@@ -86,7 +156,14 @@ def verdict(f: dict) -> tuple[str, list[str]]:
     reasons: list[str] = []
     level = 'ok'
 
-    if f['signature_api'] and f['play_services']:
+    if f.get('packed'):
+        level = 'blocked'
+        for r in f.get('packer_reasons', []):
+            reasons.append(r)
+        reasons.append('this app is packed: the real code is encrypted and unpacked at '
+                       'runtime, and the packer checks the signature before it does that -- '
+                       'a re-signed clone will not start')
+    elif f['signature_api'] and f['play_services']:
         level = 'blocked'
         reasons.append('app reads its own signing certificate and talks to Google Play '
                        '(com.android.vending) -- it will very likely refuse to start '
