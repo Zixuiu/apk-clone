@@ -86,30 +86,31 @@ APK_CLONE_AAPT2=/path/to/aapt2 APK_CLONE_QEMU_PREFIX=/path/to/amd64-root tools/a
 
 换包名不是简单的全局替换。APK 里有三种东西都写着包名，处理方式各不相同：
 
-**1. 要改的**
+**1. 要改的（身份）**
 
-- `AndroidManifest.xml` 里的 `package`、权限名、组件全名、`authorities`
+- `AndroidManifest.xml` 里的 `package`、权限名、intent action、`authorities`、
+  `taskAffinity`
 - `res/**/*.xml` 里的 `targetPackage` 之类
-- dex 里的字符串常量：intent action、binder 接口名、`pkg:id/xxx` 这种
-  `Resources.getIdentifier()` 用的资源 id 前缀
 
-**2. 不要改的**
+**2. 不要改的（类）**
 
 - **组件的类名**（`pkg.MainActivity`）。类住在 App 的 *namespace* 里，而 namespace 不改 ——
   这正是上游 `--side` 构建的做法：namespace 保持不变，只给 applicationId 加后缀。
   apktool 解包时会把 manifest 里的相对写法（`.MainActivity`）展开成全限定名，改了它，
-  manifest 就指向一个不存在的类，App 启动即崩，而且**构建不会报错**。
+  manifest 就指向一个不存在的类，**App 启动即崩，而且构建不会报错**。
   `tools/check_components.py` 专门查这一条。
+- **代码里写死的包名常量**（`pkg.SomeAction`）。这些是源码里的 `const val`，上游的
+  `--side` 构建同样不改。关键是**两边要一致**：manifest 里 activity-alias 叫
+  `pkg.LauncherFrost`，代码里发出去的 intent 也得叫 `pkg.LauncherFrost`。改了其中
+  一边，图标切换之类的功能就静默失灵。`check_components.py` 查的也是这一条。
 - **MethodChannel 名**（`pkg/channel`）。Dart 的 AOT 快照（`libapp.so`）里也有这个
   字符串，改了就破坏快照内部偏移。两边必须一致，所以 native 侧保持原名。
   MethodChannel 是进程内字符串，两个 App 同名不冲突。
 - **类描述符**（`Lcom/foo/Bar;`）。类名不改 —— 改了会让所有引用它的代码失效，
   而这本来就没必要。
 
-**3. 身份类要改的**
-
-权限名、intent action、provider 的 authority、taskAffinity —— 这些是身份，不是类。
-两个副本得各用各的，否则会互相抢。
+dex 里只有两类字符串跟着新包名走：**裸包名**（manifest 里也是这么写的）和
+**资源 id 前缀**（`pkg:id/xxx`，走 `Resources.getIdentifier()`，按 manifest 包名限定）。
 
 **3. 编译期就会炸的**
 

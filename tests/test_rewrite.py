@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
 
 import check_components  # noqa: E402
+import set_label  # noqa: E402
 from rename_package import (  # noqa: E402
     fix_illegal_resource_names,
     replace_package_id,
@@ -84,10 +85,23 @@ class TestSmaliRewrite(unittest.TestCase):
         self.assertNotIn(f'"{OLD}"', out)
 
     def test_package_id_with_suffix_is_replaced(self):
+        """A qualified constant the app spells out keeps the namespace.
+
+        The upstream `--side` build leaves these alone as well: the
+        namespace stays, only the applicationId gets a suffix. The manifest
+        names the same thing (an activity-alias is `pkg.LauncherFrost`
+        there), so rewriting one side and not the other breaks the match.
+        """
         text = '    const-string v1, "io.github.ccch1mneyyy.dsh_app.companion.REMINDER"\n'
         out, hits = rewrite_smali_text(text, OLD, NEW)
-        self.assertEqual(hits, 1)
-        self.assertIn(f'{NEW}.companion.REMINDER', out)
+        self.assertEqual(hits, 0)
+        self.assertIn(f'{OLD}.companion.REMINDER', out)
+
+    def test_an_intent_action_keeps_the_namespace(self):
+        text = '    const-string v2, "io.github.ccch1mneyyy.dsh_app.A11Y_PROBE"\n'
+        out, hits = rewrite_smali_text(text, OLD, NEW)
+        self.assertEqual(hits, 0)
+        self.assertIn(f'{OLD}.A11Y_PROBE', out)
 
     def test_method_channel_name_is_left_alone(self):
         """Dart's AOT snapshot cannot be edited; both sides must agree."""
@@ -203,7 +217,9 @@ class TestTreeRewrite(unittest.TestCase):
                 f'<shortcut targetPackage="{OLD}" />'
             )
             (root / 'smali' / 'a' / 'X.smali').write_text(
-                f'    const-string v0, "{OLD}.ACTION"\n'
+                f'    const-string v0, "{OLD}"\n'
+                f'    const-string v1, "{OLD}.ACTION"\n'
+                f'    const-string v2, "{OLD}:id/foo"\n'
             )
 
             counts = rewrite_package_id(root, OLD, NEW)
@@ -216,7 +232,13 @@ class TestTreeRewrite(unittest.TestCase):
             self.assertIn(f'targetPackage="{NEW}"', shortcuts)
 
             smali = (root / 'smali' / 'a' / 'X.smali').read_text()
-            self.assertIn(f'{NEW}.ACTION', smali)
+            # The bare package id follows the new one: the manifest spells
+            # it out the same way.
+            self.assertIn(f'const-string v0, "{NEW}"', smali)
+            # A qualified constant keeps the namespace, like upstream.
+            self.assertIn(f'const-string v1, "{OLD}.ACTION"', smali)
+            # A resource id has to follow, or the lookup will not resolve.
+            self.assertIn(f'const-string v2, "{NEW}:id/foo"', smali)
 
             self.assertGreaterEqual(counts.get('AndroidManifest.xml', 0), 1)
 
@@ -309,6 +331,46 @@ class TestComponentChecker(unittest.TestCase):
                 '</manifest>',
                 [f'{OLD}.MainActivity'])
             self.assertEqual(check_components.main_for(root), 0)
+
+
+class TestSetLabel(unittest.TestCase):
+    """The label comes from the user, so it has to be escaped."""
+
+    def _tree(self, tmp: str) -> Path:
+        root = Path(tmp)
+        values = root / 'res' / 'values'
+        values.mkdir(parents=True)
+        (values / 'strings.xml').write_text(
+            '<resources><string name="app_name">Old</string></resources>')
+        (root / 'AndroidManifest.xml').write_text(
+            '<manifest package="p"><application android:label="Old"/></manifest>')
+        return root
+
+    def test_a_plain_label_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            self.assertTrue(set_label.set_label_in_tree(root, 'My Clone'))
+            strings = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertIn('<string name="app_name">My Clone</string>', strings)
+
+    def test_xml_special_characters_are_escaped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            set_label.set_label_in_tree(root, 'A & B <c> "d"')
+            strings = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertIn('A &amp; B &lt;c&gt; &quot;d&quot;', strings)
+            # The result still has to be well formed.
+            import xml.etree.ElementTree as ET
+            ET.fromstring(strings)
+
+    def test_a_resource_reference_label_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / 'AndroidManifest.xml').write_text(
+                '<manifest package="p"><application android:label="@string/app_name"/></manifest>')
+            set_label.set_label_in_tree(root, 'My Clone')
+            manifest = (root / 'AndroidManifest.xml').read_text()
+            self.assertIn('android:label="@string/app_name"', manifest)
 
 
 if __name__ == '__main__':

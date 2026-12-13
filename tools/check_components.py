@@ -77,6 +77,24 @@ def class_exists(root: Path, name: str) -> bool:
     return False
 
 
+def dex_strings(root: Path) -> set[str]:
+    """Every string constant the dex holds."""
+    found: set[str] = set()
+    for directory in ('smali',) + tuple(
+            f'smali_classes{d}' for d in range(2, 10)):
+        base = root / directory
+        if not base.is_dir():
+            continue
+        for path in base.rglob('*.smali'):
+            try:
+                text = path.read_text(errors='replace')
+            except OSError:
+                continue
+            for match in re.finditer(r'"([^"\\\n]{4,})"', text):
+                found.add(match.group(1))
+    return found
+
+
 def main_for(root: Path) -> int:
     """Check one decoded tree. Returns 0 when every component resolves."""
     manifest = root / 'AndroidManifest.xml'
@@ -97,8 +115,54 @@ def main_for(root: Path) -> int:
             print(f'  <{element}> {name}')
         return 1
 
-    print('OK: every component in the manifest exists in the dex')
+    # A component is named in two places: the manifest, and the code that
+    # starts it. An activity-alias is `pkg.LauncherFrost` in the manifest
+    # and the intent that starts it says `pkg.LauncherFrost` too. If the
+    # rewrite moved one side and not the other, the two stop matching and
+    # the feature silently does nothing.
+    mismatched = cross_check(root, components)
+    if mismatched:
+        print(f'FAILED: {len(mismatched)} component name(s) do not match between '
+              'the manifest and the code:')
+        for name, seen in mismatched:
+            print(f'  manifest says {name}, code says {seen}')
+        return 1
+
+    print('OK: every component in the manifest exists in the dex, '
+          'and the code agrees on their names')
     return 0
+
+
+def cross_check(root: Path, components: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Find components the code names differently from the manifest.
+
+    Only the package part is compared. The manifest and the code may spell
+    the same component differently in the tail -- one may use the short
+    form, the other the full one -- but the package has to agree, or the
+    intent will not reach the component.
+    """
+    if not components:
+        return []
+
+    names = {name for _, name in components}
+    strings = dex_strings(root)
+
+    mismatched: list[tuple[str, str]] = []
+    for name in sorted(names):
+        package, _, tail = name.rpartition('.')
+        if not package:
+            continue
+        # Find the code's spelling of the same component: same tail, any
+        # package.
+        for seen in strings:
+            seen_package, _, seen_tail = seen.rpartition('.')
+            if seen_tail != tail or seen_package == package:
+                continue
+            if not seen_package.startswith('io.') and not seen_package.startswith('com.'):
+                continue
+            mismatched.append((name, seen))
+            break
+    return mismatched
 
 
 def main() -> int:

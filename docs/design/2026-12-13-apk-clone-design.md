@@ -74,24 +74,41 @@ APK → 检测(check_clonable) → 换包名(rename_package) → 改标签(set_l
     → zipalign → apksigner → 成品 APK
 ```
 
-### 换包名的三层规则
+### 换包名的分层规则
 
-APK 里有三种东西都写着包名，处理方式不同：
+APK 里有三类东西都写着包名，处理方式不同：
 
-**要改的**
+**要改的（身份）**
 
-- `AndroidManifest.xml`：`package`、权限名、组件全名、`authorities`
+- `AndroidManifest.xml`：`package`、权限名、intent action、`authorities`、
+  `taskAffinity`
 - `res/**/*.xml`：`targetPackage` 之类
-- dex 里的字符串常量：intent action、binder 接口名、`pkg:id/xxx` 资源 id 前缀
 
 其中 `pkg:id/xxx` 特别关键：它走 `Resources.getIdentifier()`，这个调用**按清单里的
 包名做限定**，所以必须跟着新包名走，否则运行时找不到 view id。
 
-**不要改的**
+**不要改的（类）**
 
+- **组件的类名**（`pkg.MainActivity`）。类住在 App 的 **namespace** 里，而 namespace
+  是不改的 —— 这正是上游 `--side` 构建的做法：`namespace` 恒定，只给
+  `applicationId` 加后缀。
+  apktool 解包时会把清单里的相对写法（`.MainActivity`）展开成全限定名；照着改，
+  清单就指向一个不存在的类，**App 启动即崩，而且构建不报错**（dsh-go 有 36 个组件
+  中招）。
+  判别靠**元素类型**，不靠命名风格：`activity` / `activity-alias` / `service` /
+  `receiver` / `provider` 的 `android:name` 是类；`permission` / `uses-permission` /
+  `action` 的 `android:name` 是身份。
+- **代码里写死的包名常量**（`pkg.SomeAction`）：源码里的 `const val`，上游同样不改。
+  关键是**两边一致** —— 清单里 activity-alias 叫 `pkg.LauncherFrost`，代码里发出去的
+  intent 也得叫 `pkg.LauncherFrost`。只改一边，图标切换等功能会静默失灵。
 - **MethodChannel 名**（`pkg/channel`）：Dart AOT 快照里也有，native 侧必须保持
   原名。MethodChannel 是进程内字符串，两个 App 同名不冲突。
 - **类描述符**（`Lcom/foo/Bar;`）：类名不改，改了会让引用它的代码全部失效。
+
+dex 里只有两类字符串跟着新包名走：**裸包名**和**资源 id 前缀**（`pkg:id/xxx`）。
+
+`tools/check_components.py` 专门查这两条：把清单里的每个组件拿到 dex 里对一遍，
+再比一遍代码里对这个组件的称呼。对不上就报错，`clone.sh` 会跑它，构建前拦截。
 
 **编译期会炸的**
 

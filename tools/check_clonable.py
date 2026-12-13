@@ -101,11 +101,11 @@ def verdict(f: dict) -> tuple[str, list[str]]:
                        'as an unauthorised copy')
 
     if f['integrity_assets']:
-        level = 'blocked' if level != 'blocked' else level
+        level = 'blocked'
         reasons.append('ships integrity-check assets: ' + ', '.join(f['integrity_assets'][:3]))
 
     if f['native_integrity']:
-        level = 'blocked' if level != 'blocked' else level
+        level = 'blocked'
         reasons.append('native libraries check for Google Play -- the app will very '
                        'likely refuse to start')
 

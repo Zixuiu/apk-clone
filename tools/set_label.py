@@ -19,8 +19,21 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def xml_escape(value: str) -> str:
+    """Escape a value for use in XML text or an attribute.
+
+    The label comes from the user, and a label like "A & B" or one with a
+    quote in it would otherwise produce a manifest that does not parse.
+    """
+    return (value.replace('&', '&amp;')
+                 .replace('<', '&lt;')
+                 .replace('>', '&gt;')
+                 .replace('"', '&quot;'))
+
+
 def set_label_in_tree(root: Path, label: str) -> bool:
     """Write the label into the decoded tree. Returns True if anything changed."""
+    escaped = xml_escape(label)
     strings = root / 'res' / 'values' / 'strings.xml'
     changed = False
 
@@ -29,7 +42,7 @@ def set_label_in_tree(root: Path, label: str) -> bool:
         # <string name="app_name">Old</string>
         new_text, n = re.subn(
             r'(<string\s+name="app_name"[^>]*>)(.*?)(</string>)',
-            lambda m: m.group(1) + label + m.group(3),
+            lambda m: m.group(1) + escaped + m.group(3),
             text,
             flags=re.DOTALL,
         )
@@ -42,7 +55,9 @@ def set_label_in_tree(root: Path, label: str) -> bool:
     if manifest.exists():
         text = manifest.read_text()
         new_text, n = re.subn(
-            r'android:label="([^"@][^"]*)"', f'android:label="{label}"', text
+            r'android:label="([^"@][^"]*)"',
+            lambda m: f'android:label="{escaped}"',
+            text,
         )
         if n:
             manifest.write_text(new_text)

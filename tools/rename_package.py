@@ -108,9 +108,30 @@ def rewrite_smali_text(text: str, old: str, new: str) -> tuple[str, int]:
     Class descriptors (`Lcom/foo/Bar;`) are left alone on purpose: the classes
     keep their names, so renaming them would break the code that references
     them for no gain.
+
+    A package-qualified name in the dex is almost always a constant the app
+    spells out in its own source -- an intent action, a broadcast name. The
+    upstream `--side` build leaves those alone too: the namespace stays and
+    only the applicationId gets a suffix, so a constant that says
+    `pkg.SomeAction` still says that in the side build.
+
+    That matters because the manifest names the same thing. An
+    activity-alias is called `pkg.LauncherFrost` in the manifest, and the
+    code that starts it sends an intent to `pkg.LauncherFrost`. Rewrite one
+    side and the two stop matching.
+
+    Two kinds of string do follow the new package:
+
+    * `<pkg>:id/...` -- a resource id looked up with
+      Resources.getIdentifier(). That lookup is qualified by the manifest
+      package, so it MUST follow the new package id or the view id will
+      not resolve at runtime.
+    * the bare package id on its own, which the manifest also spells out
+      (its `package` attribute, and the providers' authorities).
     """
     hits = 0
     pattern = _package_id_pattern(old, new, keep_slash=True)
+    bare = re.compile(r'^' + re.escape(old) + r'$')
 
     def fix(m: re.Match[str]) -> str:
         nonlocal hits
@@ -121,11 +142,12 @@ def rewrite_smali_text(text: str, old: str, new: str) -> tuple[str, int]:
         # the same string and cannot be edited without breaking its internal
         # offsets, so the native side has to keep the old spelling too. A
         # MethodChannel is a per-process string: two apps may share one.
-        #
-        # `<pkg>:id/...` on the other hand is a resource id looked up with
-        # Resources.getIdentifier(). That lookup is qualified by the manifest
-        # package, so it MUST follow the new package id or the view id will
-        # not resolve at runtime.
+        if '/' in body and not body.startswith(old + ':'):
+            return m.group(0)
+        # A qualified name that is not a resource id is a constant the app
+        # spells out; it stays with the namespace.
+        if not bare.match(body) and ':id/' not in body:
+            return m.group(0)
         out, n = pattern.subn(new, body)
         if not n:
             return m.group(0)
