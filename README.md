@@ -50,12 +50,25 @@ python3 tools/check_clonable.py /path/to/app.apk
 scripts/setup_toolchain.sh
 ```
 
-需要 JDK、apktool、`aapt2`、`zipalign`、`apksigner`。
+需要 JDK、apktool、`aapt2`、`zipalign`、`apksigner`。脚本会自己装好系统包、把 apktool
+2.11.1 和 build-tools r34 下载到 `tools/`，并生成签名用的密钥。
 
 **arm64 机器上的坑**：apktool 自带的 `aapt2` 是 x86_64 二进制，arm64 上跑不起来；
 系统 apt 里的 `aapt2` 又太老，认不出 `--no-compile-sdk-metadata`，也读不了新版
-framework 的 `arsc`。解决办法是用 Google build-tools r34 的 `aapt2` 配
-`qemu-user-static` 跑，`scripts/setup_toolchain.sh` 会把这套配好。
+framework 的 `arsc`。`setup_toolchain.sh` 的做法是：下载 Google build-tools r34 的
+`aapt2`，用 `qemu-user-static` 跑它，再把启动包装器替换进 apktool 的 jar 里
+（apktool 调用的是它自带的那个副本，不换掉就还是 `could not exec`）。
+
+```bash
+# 单独确认工具链是否正常
+tools/aapt2 version          # 应输出 Android Asset Packaging Tool (aapt) 2.19-...
+```
+
+如果你的路径和默认不同，用环境变量覆盖：
+
+```bash
+APK_CLONE_AAPT2=/path/to/aapt2 APK_CLONE_QEMU_PREFIX=/path/to/amd64-root tools/aapt2 version
+```
 
 ## 工具
 
@@ -64,6 +77,7 @@ framework 的 `arsc`。解决办法是用 Google build-tools r34 的 `aapt2` 配
 | `tools/rename_package.py` | 换包名：清单、资源、dex 里的字符串常量 |
 | `tools/check_clonable.py` | 静态检查这 App 有没有自校验 |
 | `tools/set_label.py` | 改桌面图标下的名字 |
+| `tools/aapt2` | arm64 上用 qemu 跑 build-tools aapt2 的包装器 |
 | `scripts/clone.sh` | 串起全流程：改包名 → 改名 → 对齐 → 签名 |
 | `scripts/setup_toolchain.sh` | 装齐依赖（含 arm64 的 qemu 方案） |
 
