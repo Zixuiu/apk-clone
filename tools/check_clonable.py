@@ -48,6 +48,23 @@ PLAY_PROTECTION_HINTS = [
 # re-sign it.
 PACKER_ASSET_SUFFIXES = ('.eda', '.dat', '.bin', '.dex', '.so')
 
+# The libraries of the packers seen most often, by name. A packer that
+# carries its own library in assets is telling us what it is, and the size
+# of the dex cannot be relied on: some packers add a good deal of their
+# own code to it.
+PACKER_LIBRARIES = (
+    'libjiagu',        # 360 Jiagu
+    'libjiagu_64',
+    'libshell',
+    'libsecexe',
+    'libDexHelper',
+    'libprotect',
+    'libnesec',
+    'libchaosvmp',
+    'libexecmain',
+    'libpacker',
+)
+
 
 def looks_packed(z: zipfile.ZipFile) -> tuple[bool, list[str]]:
     """Whether the APK is a packed/protected build, and what gave it away.
@@ -62,9 +79,27 @@ def looks_packed(z: zipfile.ZipFile) -> tuple[bool, list[str]]:
     the app, and there is an opaque blob in assets where the real code
     hides. A Flutter app also keeps its code out of the dex, but it puts it
     in libapp.so where it can be read, and its dex is still megabytes big.
+
+    The dex is not always small -- some packers put a good deal of their
+    own code in it -- so a packer that can be recognised by name is
+    recognised by name.
     """
     names = z.namelist()
     reasons: list[str] = []
+
+    # A packer's own library in assets is the clearest sign there is, and it
+    # settles the question on its own: the size of the dex does not matter,
+    # because some packers put a good deal of their own code in it.
+    packer_library = None
+    for n in names:
+        if not n.startswith('assets/'):
+            continue
+        base = n.rsplit('/', 1)[-1].lower()
+        if any(base.startswith(lib) for lib in PACKER_LIBRARIES):
+            packer_library = n
+            break
+    if packer_library is not None:
+        return True, [f'assets/{packer_library.rsplit("/", 1)[-1]} is a packer library']
 
     dex_names = [n for n in names if n.endswith('.dex')]
     if not dex_names:
@@ -106,6 +141,48 @@ def looks_packed(z: zipfile.ZipFile) -> tuple[bool, list[str]]:
     return True, reasons
 
 
+def looks_flattened(z: zipfile.ZipFile) -> tuple[bool, list[str]]:
+    """Whether the app's resources have been flattened into the APK's root.
+
+    A packer may move every compiled resource file out of res/ and into
+    the root of the APK, where the directory that says what the file is
+    used to be. The resources themselves are correct -- the resource table
+    still points at them -- but nothing in the APK says which of them is an
+    anim and which is a layout, so they cannot be put back together.
+
+    A tool that has to rebuild the resources cannot make a clone of such
+    an app.
+    """
+    names = z.namelist()
+    if 'resources.arsc' not in names:
+        return False, []
+
+    # How many compiled resources are in the root, and how many are in the
+    # places they belong to?
+    root_xml = 0
+    under_res = 0
+    for n in names:
+        if not n.endswith('.xml'):
+            continue
+        if '/' not in n:
+            root_xml += 1
+        elif n.startswith('res/'):
+            under_res += 1
+
+    if root_xml < 3:
+        # One or two files in the root is normal; some apps ship a stray
+        # file there.
+        return False, []
+
+    if under_res > root_xml:
+        return False, []
+
+    return True, [
+        f'{root_xml} resource files are in the root of the APK instead of '
+        'under res/, so their types cannot be told apart'
+    ]
+
+
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
@@ -120,6 +197,8 @@ def scan(apk: Path) -> dict:
         'uses_play': False,
         'packed': False,
         'packer_reasons': [],
+        'flattened': False,
+        'flattened_reasons': [],
     }
     with zipfile.ZipFile(apk) as z:
         names = z.namelist()
@@ -134,6 +213,10 @@ def scan(apk: Path) -> dict:
         packed, packer_reasons = looks_packed(z)
         findings['packed'] = packed
         findings['packer_reasons'] = packer_reasons
+
+        flattened, flattened_reasons = looks_flattened(z)
+        findings['flattened'] = flattened
+        findings['flattened_reasons'] = flattened_reasons
 
         for n in names:
             if not (n.endswith('.dex') or n.startswith('lib/') and n.endswith('.so')):
@@ -163,6 +246,13 @@ def verdict(f: dict) -> tuple[str, list[str]]:
         reasons.append('this app is packed: the real code is encrypted and unpacked at '
                        'runtime, and the packer checks the signature before it does that -- '
                        'a re-signed clone will not start')
+    elif f.get('flattened'):
+        level = 'blocked'
+        for r in f.get('flattened_reasons', []):
+            reasons.append(r)
+        reasons.append('this app keeps its resources in the root of the APK, where their '
+                       'types cannot be told apart, so they cannot be rebuilt -- a clone '
+                       'would not start')
     elif f['signature_api'] and f['play_services']:
         level = 'blocked'
         reasons.append('app reads its own signing certificate and talks to Google Play '

@@ -32,6 +32,11 @@ from pathlib import Path
 # before a rebuild is possible.
 ILLEGAL_RES_NAME = re.compile(r'^\$')
 
+# A resource name has to start with a letter. Some apps use hashes for
+# their names ('6e1f', '030'), which is fine in the compiled resource table
+# but not in the XML aapt2 compiles.
+LEGAL_RES_NAME = re.compile(r'^[a-zA-Z_]')
+
 # A package id: at least two dot-separated segments, each starting with a letter.
 PKG_ID = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')
 
@@ -51,6 +56,24 @@ CLASS_ELEMENTS = frozenset({
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def apktool_usable(apktool: str) -> bool:
+    """Whether apktool can be run at all.
+
+    Used to tell two failures apart: an app whose manifest is broken, and
+    a toolchain whose apktool jar is a truncated download. Only the first
+    is worth trying to repair.
+    """
+    jar = Path(apktool)
+    if jar.suffix == '.jar' and jar.exists():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import check_toolchain
+            return check_toolchain.apktool_works(jar)
+        except Exception:
+            return True
+    return True
 
 
 def read_package_id(apk: Path, aapt2: str) -> str:
@@ -214,6 +237,26 @@ def replace_package_id(text: str, old: str, new: str,
     return ''.join(out_parts), hits
 
 
+def read_text_file(path: Path) -> str | None:
+    """Read a file as text, or return None if it is not text.
+
+    Some resources are kept as compiled XML -- binary files that apktool
+    could not decode. They are not text, and they must not be rewritten as
+    if they were.
+    """
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return None
+    if blob.startswith(b'\x03\x00\x08\x00'):
+        # Compiled Android XML.
+        return None
+    try:
+        return blob.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+
 def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
     """Rewrite every mention of `old` under `root` (a decoded apk tree)."""
     counts: dict[str, int] = {}
@@ -229,8 +272,8 @@ def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
     res = root / 'res'
     if res.is_dir():
         for path in res.rglob('*.xml'):
-            text = path.read_text()
-            if old not in text:
+            text = read_text_file(path)
+            if text is None or old not in text:
                 continue
             out, hits = replace_package_id(text, old, new, context='resource')
             if hits:
@@ -251,19 +294,135 @@ def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
     return counts
 
 
-def fix_illegal_resource_names(root: Path) -> list[str]:
-    """Rename `$`-prefixed resource files and every reference to them.
+def _illegal_entry_names(res: Path) -> dict[str, str]:
+    """Find resource names aapt2 will not accept, and give them new ones.
 
-    aapt2 refuses to compile a resource whose name starts with '$'. Flutter
-    apps and some Chinese forks ship them; apktool decodes them as
-    `$name__0.xml`.
+    A resource name has to start with a letter. Some apps use hashes for
+    their names, which is legal in the compiled resource table but not in
+    the XML that aapt2 compiles.
+
+    The new name is derived from the old one so that the two can still be
+    told apart when reading the tree, and it is checked against every name
+    already in use -- an app may well have a legal name that the derived
+    one would take.
+    """
+    # Every name in use, so the new ones cannot collide.
+    taken: set[str] = set()
+    candidates: set[str] = set()
+    for path in res.rglob('*.xml'):
+        text = read_text_file(path)
+        if text is None:
+            continue
+        for m in re.finditer(r'\bname="([^"]+)"', text):
+            name = m.group(1)
+            if not name:
+                continue
+            taken.add(name)
+            # A '$' name is dealt with by renaming the file it lives in;
+            # handling it here as well would rename it twice.
+            if ILLEGAL_RES_NAME.match(name):
+                continue
+            if not LEGAL_RES_NAME.match(name):
+                candidates.add(name)
+
+    mapping: dict[str, str] = {}
+    for old in sorted(candidates):
+        base = f'res_{old}'
+        # The name has to start with a letter; a name that is only
+        # punctuation still needs one put in front of it.
+        if not base[0].isalpha():
+            base = f'res_{base}'
+        new = base
+        n = 1
+        while new in taken:
+            new = f'{base}_{n}'
+            n += 1
+        taken.add(new)
+        mapping[old] = new
+    return mapping
+
+
+def fix_unknown_resources(root: Path) -> list[str]:
+    """Move resources apktool could not decode back into the build.
+
+    Some apps keep resources as compiled XML. apktool cannot read those,
+    so it puts them in `unknown/` -- but the resource table still says what
+    they are: `values/anims.xml` says that `eEae.xml` is an anim. Left in
+    `unknown/`, the file is not part of the build, and aapt2 reports that
+    the reference points at nothing.
+
+    So the values files are read for the type each file was given, and the
+    file is moved into the directory that type calls for. The name may have
+    to change too: aapt2 will not accept a name that does not start with a
+    letter.
+    """
+    unknown = root / 'unknown'
+    res = root / 'res'
+    if not unknown.is_dir() or not res.is_dir():
+        return []
+
+    # What is each file called, and what kind of resource is it?
+    wanted: dict[str, str] = {}
+    for values in sorted(res.glob('values*')):
+        if not values.is_dir():
+            continue
+        for path in sorted(values.glob('*.xml')):
+            if path.name == 'public.xml':
+                continue
+            try:
+                text = path.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            # <item type="anim" name="366a8">eEae.xml</item>
+            for m in re.finditer(
+                    r'<item\s+type="([^"]+)"[^>]*>\s*([^<>]+?)\s*</item>', text):
+                kind, value = m.group(1), m.group(2).strip()
+                if kind and value and '/' not in value:
+                    wanted[value] = kind
+
+    moved: list[str] = []
+    for path in sorted(unknown.glob('*.xml')):
+        kind = wanted.get(path.name)
+        if kind is None:
+            continue
+        target_dir = res / kind
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stem = path.stem
+        if not LEGAL_RES_NAME.match(stem):
+            stem = f'res_{stem}'
+        target = target_dir / f'{stem}{path.suffix}'
+        n = 1
+        while target.exists():
+            target = target_dir / f'{stem}_{n}{path.suffix}'
+            n += 1
+        shutil.move(str(path), str(target))
+        moved.append(f'unknown/{path.name} -> res/{kind}/{target.name}')
+    return moved
+
+
+def fix_illegal_resource_names(root: Path) -> list[str]:
+    """Rename resources aapt2 will not accept, and follow every reference.
+
+    Two kinds of name are rejected:
+
+      * a name starting with '$' -- Flutter apps and some Chinese forks ship
+        these; apktool decodes them as `$name__0.xml`;
+      * a name that does not start with a letter -- some apps name their
+        resources with hashes ('6e1f', '030'). These are legal inside the
+        compiled resource table, where a resource is addressed by number,
+        but aapt2 refuses to compile them from XML.
+
+    The name is the smaller problem. The code refers to resources by their
+    number, and public.xml is what pins that number down, so the id has to
+    stay with the resource when the name changes.
     """
     res = root / 'res'
     if not res.is_dir():
         return []
     renamed: list[str] = []
-    mapping: dict[str, str] = {}
 
+    # ---- file names: res/drawable/$foo.xml and friends
+    mapping: dict[str, str] = {}
     for path in res.rglob('*.xml'):
         stem = path.stem
         if not ILLEGAL_RES_NAME.match(stem):
@@ -277,16 +436,32 @@ def fix_illegal_resource_names(root: Path) -> list[str]:
         path.rename(path.parent / f'{candidate}.xml')
         renamed.append(f'{path.relative_to(root)} -> {candidate}.xml')
 
-    if not mapping:
+    # ---- entry names inside the XML: name="6e1f"
+    # These have no file of their own; they live in the values/ files, and
+    # every language variant of that file has to change together.
+    entry_mapping = _illegal_entry_names(res)
+    for old, new in entry_mapping.items():
+        renamed.append(f'resource {old} -> {new}')
+
+    if not mapping and not entry_mapping:
         return renamed
 
+    everything = dict(mapping)
+    everything.update(entry_mapping)
+
     for path in res.rglob('*.xml'):
-        text = path.read_text()
+        text = read_text_file(path)
+        if text is None:
+            continue
         original = text
-        for old, new in mapping.items():
-            text = text.replace(f'@{old}', f'@{new}')
-            text = text.replace(f'"{old}"', f'"{new}"')
-            text = re.sub(rf'(?<=["@/]){re.escape(old)}(?=["\s/>])', new, text)
+        for old, new in everything.items():
+            # The name of an entry: name="6e1f"
+            text = text.replace(f'name="{old}"', f'name="{new}"')
+            # A reference to it: @string/6e1f, ?attr/6e1f, @$foo.
+            # The name has to end at a boundary: '<' ends it when the
+            # reference is the content of an element, '"' when it is an
+            # attribute value.
+            text = re.sub(rf'(?<=[@/$]){re.escape(old)}(?=["\s/>.:<])', new, text)
         if text != original:
             path.write_text(text)
 
@@ -375,8 +550,22 @@ def main() -> int:
     try:
         subprocess.run(decode_cmd, check=True)
     except subprocess.CalledProcessError:
-        # Some packers break the binary manifest on purpose so that a
-        # normal tool cannot read it. Put it back together and try again.
+        # Two very different things can make apktool fail here, and they
+        # need different answers.
+        #
+        # The app's manifest may be broken on purpose by a packer. That is
+        # worth trying to repair.
+        #
+        # Or apktool itself may not be usable -- a download that was cut
+        # short leaves a truncated jar behind. Repairing the manifest
+        # would then be repairing something that was never broken, and the
+        # real fault would go unreported. So check the tool first.
+        if not apktool_usable(args.apktool):
+            raise SystemExit(
+                f'apktool cannot be run from {args.apktool}.\n'
+                'The toolchain is damaged -- run scripts/setup_toolchain.sh '
+                'to fetch it again.'
+            )
         repaired = work / 'repaired.apk'
         log('the manifest could not be decoded -- trying to repair it')
         subprocess.run([sys.executable, str(Path(__file__).with_name('fix_axml.py')),
@@ -388,6 +577,13 @@ def main() -> int:
     renamed = fix_illegal_resource_names(decoded)
     for item in renamed:
         log(f'renamed resource: {item}')
+
+    # The files apktool could not decode go back into the build first:
+    # their names have to be legal before the names in the values files
+    # are rewritten to match.
+    restored = fix_unknown_resources(decoded)
+    for item in restored:
+        log(f'restored resource: {item}')
 
     counts = rewrite_package_id(decoded, old, args.new_id)
     total = sum(counts.values())

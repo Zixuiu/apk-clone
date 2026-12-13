@@ -91,32 +91,50 @@ fi
 
 say "installing apktool"
 APKTOOL="$TOOLS/apktool.jar"
-if [ ! -f "$APKTOOL" ]; then
-  # Pinned: 2.11.1 is the release this tool was built and tested against.
-  # A newer apktool may call aapt2 differently, so the version is not
-  # "latest".
-  #
-  # The asset is named after the version -- there is no plain `apktool.jar`
-  # on the release page.
-  URL="https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
-  # GitHub is unreliable over a phone's mobile connection: the transfer
-  # often dies half way through and leaves a truncated jar that java then
-  # refuses to open. Retry, and check the result is a real jar before
-  # keeping it.
-  for attempt in 1 2 3 4 5; do
-    rm -f "$APKTOOL"
-    if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 300 \
-         "$URL" -o "$APKTOOL" \
-       && java -jar "$APKTOOL" --version >/dev/null 2>&1; then
-      break
+# The toolchain is the same for every checkout on this device, and fetching
+# it costs about 140MB over a mobile connection. Keep it in one place
+# outside the checkout so that a second clone of the project costs nothing
+# to set up.
+APK_CLONE_CACHE="${APK_CLONE_CACHE:-$HOME/.dsh/apk-clone/cache}"
+mkdir -p "$APK_CLONE_CACHE"
+
+# The question is not "is the file there?" but "does it run?". A download
+# that dies half way through leaves a truncated jar behind, and checking
+# only for the file would mistake that for an installed toolchain -- and
+# then never download it again.
+if ! python3 "$TOOLS/check_toolchain.py" --jar "$APKTOOL" --quiet; then
+  # A good copy from another checkout is worth more than another download.
+  if python3 "$TOOLS/check_toolchain.py" --jar "$APK_CLONE_CACHE/apktool.jar" --quiet; then
+    cp "$APK_CLONE_CACHE/apktool.jar" "$APKTOOL"
+    echo "    took apktool from the cache"
+  else
+    # Pinned: 2.11.1 is the release this tool was built and tested against.
+    # A newer apktool may call aapt2 differently, so the version is not
+    # "latest".
+    #
+    # The asset is named after the version -- there is no plain `apktool.jar`
+    # on the release page.
+    URL="https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+    # GitHub is unreliable over a phone's mobile connection: the transfer
+    # often dies half way through and leaves a truncated jar that java then
+    # refuses to open. Retry, and check the result is a real jar before
+    # keeping it.
+    for attempt in 1 2 3 4 5; do
+      rm -f "$APKTOOL"
+      if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 300 \
+           "$URL" -o "$APKTOOL" \
+         && python3 "$TOOLS/check_toolchain.py" --jar "$APKTOOL" --quiet; then
+        break
+      fi
+      echo "    download attempt $attempt failed, retrying" >&2
+      sleep 5
+    done
+    if ! python3 "$TOOLS/check_toolchain.py" --jar "$APKTOOL" --quiet; then
+      rm -f "$APKTOOL"
+      echo "could not download a working apktool.jar; put one at $APKTOOL" >&2
+      exit 1
     fi
-    echo "    download attempt $attempt failed, retrying" >&2
-    sleep 5
-  done
-  if ! java -jar "$APKTOOL" --version >/dev/null 2>&1; then
-    rm -f "$APKTOOL"
-    echo "could not download a working apktool.jar; put one at $APKTOOL" >&2
-    exit 1
+    cp "$APKTOOL" "$APK_CLONE_CACHE/apktool.jar"
   fi
 fi
 java -jar "$APKTOOL" --version
@@ -142,22 +160,41 @@ if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
   # The zip is over a hundred megabytes; on a phone connection it often
   # needs a few tries. A truncated zip is worse than none: unzip fails
   # halfway through and leaves a half-extracted directory behind.
-  if [ ! -f "$zip" ] || ! unzip -tq "$zip" >/dev/null 2>&1; then
-    rm -f "$zip"
-    for attempt in 1 2 3 4 5; do
-      rm -f "$zip"
-      if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
-           "$BUILD_TOOLS_URL" -o "$zip" \
-         && unzip -tq "$zip" >/dev/null 2>&1; then
-        break
+  if [ ! -x "$TOOLS/android-r34/aapt2" ]; then
+    # Another checkout may already have the unpacked directory. That is
+    # worth more than the download, and it is what gets cached below --
+    # the zip itself is not kept, because the unpacked form is what is
+    # actually used and the zip is a hundred megabytes of nothing else.
+    if [ -x "$APK_CLONE_CACHE/android-r34/aapt2" ]; then
+      rm -rf "$TOOLS/android-r34"
+      cp -r "$APK_CLONE_CACHE/android-r34" "$TOOLS/android-r34"
+      echo "    took build-tools from the cache"
+    else
+      if [ ! -f "$zip" ] || ! unzip -tq "$zip" >/dev/null 2>&1; then
+        rm -f "$zip"
+        for attempt in 1 2 3 4 5; do
+          rm -f "$zip"
+          if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
+               "$BUILD_TOOLS_URL" -o "$zip" \
+             && unzip -tq "$zip" >/dev/null 2>&1; then
+            break
+          fi
+          echo "    download attempt $attempt failed, retrying" >&2
+          sleep 5
+        done
+        if ! unzip -tq "$zip" >/dev/null 2>&1; then
+          rm -f "$zip"
+          echo "could not download a valid build-tools zip" >&2
+          exit 1
+        fi
       fi
-      echo "    download attempt $attempt failed, retrying" >&2
-      sleep 5
-    done
-    if ! unzip -tq "$zip" >/dev/null 2>&1; then
+      rm -rf "$TOOLS/android-r34"
+      unzip -q "$zip" -d "$TOOLS/build-tools-tmp"
+      mv "$TOOLS/build-tools-tmp"/android-* "$TOOLS/android-r34"
+      rm -rf "$TOOLS/build-tools-tmp"
       rm -f "$zip"
-      echo "could not download a valid build-tools zip" >&2
-      exit 1
+      rm -rf "$APK_CLONE_CACHE/android-r34"
+      cp -r "$TOOLS/android-r34" "$APK_CLONE_CACHE/android-r34"
     fi
   fi
   if [ ! -x "$TOOLS/android-r34/aapt2" ]; then

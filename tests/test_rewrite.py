@@ -15,6 +15,7 @@ These cover the cases that actually broke during development:
 Run: python3 tests/test_rewrite.py
 """
 
+import re
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ import check_components  # noqa: E402
 import set_label  # noqa: E402
 from rename_package import (  # noqa: E402
     fix_illegal_resource_names,
+    fix_unknown_resources,
     replace_package_id,
     rewrite_package_id,
     rewrite_smali_text,
@@ -283,6 +285,210 @@ class TestIllegalResourceNames(unittest.TestCase):
             renamed = fix_illegal_resource_names(root)
             self.assertEqual(renamed, [])
             self.assertTrue((drawable / 'ic_launcher.xml').exists())
+
+
+class TestNumericResourceNames(unittest.TestCase):
+    """Some apps name their resources with hashes -- '6e1f', '030', '42'.
+
+    aapt2 refuses to compile a resource whose name does not start with a
+    letter, so an app like that cannot be rebuilt as it stands. The names
+    have to be changed, and everything that refers to them has to change
+    with them.
+
+    The resource id matters more than the name: the code refers to
+    resources by their number, not by their name. public.xml is what pins
+    that number down, so it has to be carried over to the new name.
+    """
+
+    def make_app(self, root: Path) -> None:
+        values = root / 'res' / 'values'
+        values.mkdir(parents=True)
+        (values / 'strings.xml').write_text(
+            '<string name="6e1f">Go</string>\n'
+            '<string name="030">Call</string>\n'
+            '<string name="ok">Fine</string>\n'
+        )
+        (values / 'public.xml').write_text(
+            '  <public type="string" name="6e1f" id="0x7f0a0001" />\n'
+            '  <public type="string" name="030" id="0x7f0a0002" />\n'
+            '  <public type="string" name="ok" id="0x7f0a0003" />\n'
+        )
+
+    def test_a_numeric_name_is_renamed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            renamed = fix_illegal_resource_names(root)
+            self.assertTrue(renamed)
+            text = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertNotIn('name="6e1f"', text)
+            self.assertNotIn('name="030"', text)
+
+    def test_the_new_name_still_starts_with_a_letter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_illegal_resource_names(root)
+            text = (root / 'res' / 'values' / 'strings.xml').read_text()
+            for name in re.findall(r'name="([^"]+)"', text):
+                self.assertTrue(re.match(r'^[a-zA-Z_]', name), name)
+
+    def test_the_resource_id_is_kept(self):
+        """The number the code refers to must not move."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_illegal_resource_names(root)
+            public = (root / 'res' / 'values' / 'public.xml').read_text()
+            self.assertIn('id="0x7f0a0001"', public)
+            self.assertIn('id="0x7f0a0002"', public)
+
+    def test_the_id_stays_with_the_same_resource(self):
+        """The name may change; the id must not move to another entry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_illegal_resource_names(root)
+            public = (root / 'res' / 'values' / 'public.xml').read_text()
+            entries = dict(re.findall(r'name="([^"]+)"[^>]*id="([^"]+)"', public))
+            ids = sorted(entries.values())
+            self.assertEqual(ids, ['0x7f0a0001', '0x7f0a0002', '0x7f0a0003'])
+
+    def test_a_legal_name_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_illegal_resource_names(root)
+            text = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertIn('name="ok"', text)
+
+    def test_references_are_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            layout = root / 'res' / 'layout'
+            layout.mkdir(parents=True)
+            (layout / 'main.xml').write_text(
+                '<TextView android:text="@string/6e1f" />\n')
+            fix_illegal_resource_names(root)
+            text = (layout / 'main.xml').read_text()
+            self.assertNotIn('@string/6e1f', text)
+            self.assertIn('@string/', text)
+
+    def test_the_same_name_in_two_files_is_changed_in_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            other = root / 'res' / 'values-af'
+            other.mkdir(parents=True)
+            (other / 'strings.xml').write_text(
+                '<string name="6e1f">Gaan op</string>\n')
+            fix_illegal_resource_names(root)
+            self.assertNotIn('name="6e1f"',
+                             (other / 'strings.xml').read_text())
+
+    def test_the_new_name_does_not_collide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            # An app may already have a legal name that the new one would
+            # take. The legal one keeps it.
+            (root / 'res' / 'values' / 'strings.xml').write_text(
+                '<string name="6e1f">Go</string>\n'
+                '<string name="res_6e1f">Something else</string>\n'
+            )
+            fix_illegal_resource_names(root)
+            text = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertIn('name="res_6e1f"', text)
+            names = re.findall(r'name="([^"]+)"', text)
+            self.assertEqual(len(names), len(set(names)), names)
+
+    def test_running_it_twice_changes_nothing_the_second_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_illegal_resource_names(root)
+            before = (root / 'res' / 'values' / 'strings.xml').read_text()
+            fix_illegal_resource_names(root)
+            after = (root / 'res' / 'values' / 'strings.xml').read_text()
+            self.assertEqual(before, after)
+
+
+class TestUnknownResourcesArePutBack(unittest.TestCase):
+    """Some apps keep resources as compiled XML in files apktool cannot read.
+
+    apktool puts a file it could not decode into `unknown/`, but the
+    resource table still says what it is: `values/anims.xml` says that
+    `eEae.xml` is an anim. Left in `unknown/`, the file is not part of
+    the build, and aapt2 reports that the reference points at nothing.
+
+    The fix is to move each file back into the directory its type calls
+    for, under a name that aapt2 will accept.
+    """
+
+    def make_app(self, root: Path) -> None:
+        values = root / 'res' / 'values'
+        values.mkdir(parents=True)
+        (values / 'anims.xml').write_text(
+            '<item type="anim" name="366a8">eEae.xml</item>\n'
+            '<item type="anim" name="ok">good.xml</item>\n'
+        )
+        unknown = root / 'unknown'
+        unknown.mkdir(parents=True)
+        # apktool leaves files it could not decode as compiled XML.
+        (unknown / 'eEae.xml').write_bytes(b'\x03\x00\x08\x00\x00\x00')
+        (unknown / 'unrelated.txt').write_bytes(b'not a resource')
+
+    def test_the_file_is_moved_into_its_type_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            moved = fix_unknown_resources(root)
+            self.assertTrue(moved)
+            self.assertTrue((root / 'res' / 'anim' / 'eEae.xml').exists())
+            self.assertFalse((root / 'unknown' / 'eEae.xml').exists())
+
+    def test_a_file_that_is_already_in_place_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            anim = root / 'res' / 'anim'
+            anim.mkdir(parents=True)
+            (anim / 'good.xml').write_bytes(b'\x03\x00\x08\x00\x00\x00')
+            moved = fix_unknown_resources(root)
+            self.assertTrue((anim / 'good.xml').exists())
+            self.assertNotIn('good.xml', ' '.join(moved))
+
+    def test_files_that_are_not_resources_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_unknown_resources(root)
+            self.assertTrue((root / 'unknown' / 'unrelated.txt').exists())
+
+    def test_the_new_name_is_legal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_unknown_resources(root)
+            for path in (root / 'res' / 'anim').iterdir():
+                self.assertTrue(re.match(r'^[a-zA-Z_]', path.stem), path.name)
+
+    def test_the_reference_is_updated_to_the_new_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_unknown_resources(root)
+            text = (root / 'res' / 'values' / 'anims.xml').read_text()
+            self.assertIn('eEae.xml', text)
+
+    def test_the_type_comes_from_the_values_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_app(root)
+            fix_unknown_resources(root)
+            self.assertTrue((root / 'res' / 'animator').exists() is False)
+            self.assertTrue((root / 'res' / 'anim').is_dir())
 
 
 class TestComponentChecker(unittest.TestCase):

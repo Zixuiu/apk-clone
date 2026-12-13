@@ -170,6 +170,56 @@ class TestPackedAppDetection(unittest.TestCase):
             level, reasons = check_clonable.verdict(check_clonable.scan(path))
             self.assertNotIn('packed', ' '.join(reasons))
 
+    def test_a_packed_app_with_a_big_dex_is_still_blocked(self):
+        """Some packers leave a large dex behind.
+
+        The loader is small, but the packer may add its own libraries to
+        it, so the size of the dex alone cannot decide this. The packer's
+        own library in assets can.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = self._apk(tmp, b'dex\n035\x00' + b'\x00' * 8_000_000,
+                            {'assets/libjiagu_64.so': b'\x7fELF' + b'\x00' * 800_000,
+                             'assets/jiagu_config': b'{}'})
+            level, reasons = check_clonable.verdict(check_clonable.scan(apk))
+            self.assertEqual(level, 'blocked')
+            self.assertTrue(any('jiagu' in r or 'packed' in r for r in reasons),
+                            reasons)
+
+    def test_a_packer_that_flattens_the_resources_is_blocked(self):
+        """A packer that keeps every resource in the APK's root.
+
+        The resources are still compiled and correct, but a tool cannot
+        rebuild them, because it cannot tell which file belongs to which
+        resource type.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'app.apk'
+            with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+                z.writestr('classes.dex', b'dex\n035\x00' + b'\x00' * 2_000_000)
+                z.writestr('AndroidManifest.xml', b'\x03\x00\x08\x00')
+                z.writestr('resources.arsc', b'\x02\x00\x0c\x00')
+                z.writestr('eEae.xml', b'\x03\x00\x08\x00' + b'\x00' * 380)
+                z.writestr('7a.xml', b'\x03\x00\x08\x00' + b'\x00' * 380)
+            level, reasons = check_clonable.verdict(check_clonable.scan(path))
+            self.assertEqual(level, 'blocked')
+            self.assertTrue(any('root' in r or 'packed' in r for r in reasons),
+                            reasons)
+
+    def test_an_app_with_normal_resources_is_not_blocked(self):
+        """Resources under res/ are normal and must not raise a flag."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'app.apk'
+            with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+                z.writestr('classes.dex', b'dex\n035\x00' + b'\x00' * 2_000_000)
+                z.writestr('AndroidManifest.xml', b'\x03\x00\x08\x00')
+                z.writestr('resources.arsc', b'\x02\x00\x0c\x00')
+                z.writestr('res/values/strings.xml', b'<resources />')
+                z.writestr('res/drawable/icon.png', b'\x89PNG')
+            level, reasons = check_clonable.verdict(check_clonable.scan(path))
+            self.assertNotEqual(level, 'blocked')
+            self.assertNotIn('root', ' '.join(reasons))
+
 
 class TestDexRewriteDecision(unittest.TestCase):
     """When the code does not mention the package id, the code stays as it is."""

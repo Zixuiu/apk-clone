@@ -47,8 +47,23 @@ done
 [[ -n "$OUT_DIR" ]] || OUT_DIR="${APK_CLONE_OUT_DIR:-/sdcard/Download/apk-clone}"
 [[ -n "$LABEL" ]] || LABEL="${APP_NAME:-分身}分身"
 
-if [[ ! -x "$TOOLS/aapt2" && ! -x "$TOOLS/apktool.jar" ]]; then
-  echo "the toolchain is not set up yet -- run scripts/setup_toolchain.sh" >&2
+if ! python3 "$TOOLS/check_toolchain.py" --jar "$TOOLS/apktool.jar" --quiet; then
+  cat >&2 <<EOF
+the toolchain is not working -- apktool cannot be run.
+
+That usually means the download was cut short and left a broken file
+behind. Run scripts/setup_toolchain.sh to fetch it again; it will replace
+the damaged file.
+EOF
+  exit 1
+fi
+
+if ! python3 "$TOOLS/check_toolchain.py" --aapt2 "$TOOLS/aapt2" --quiet; then
+  cat >&2 <<EOF
+the toolchain is not working -- aapt2 cannot be run.
+
+Run scripts/setup_toolchain.sh to fetch it again.
+EOF
   exit 1
 fi
 
