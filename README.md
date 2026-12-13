@@ -59,6 +59,17 @@ framework 的 `arsc`。`setup_toolchain.sh` 的做法是：下载 Google build-t
 `aapt2`，用 `qemu-user-static` 跑它，再把启动包装器替换进 apktool 的 jar 里
 （apktool 调用的是它自带的那个副本，不换掉就还是 `could not exec`）。
 
+跑 amd64 的 aapt2 要先让 apt 能取到 amd64 的包，这里还有两个坑：
+
+- 手机上的 apt 源指向 `ports.ubuntu.com/ubuntu-ports/`，那个目录**没有 amd64 的包**。
+  一旦把 amd64 加成外部架构，apt 就会去那里找，然后每个索引都 404。脚本会把原有
+  源固定到主机架构，并单独加一个指向 `archive.ubuntu.com` 的 amd64 源。
+- 机器上不一定有 `sudo`（Ubuntu 24.04 跑在 proot 里常常没有），而且用户可能就是
+  root。脚本统一走一个 `as_root` 辅助函数，两种情况都能跑。
+
+手机网络下载 GitHub 上的文件常常中途断掉，脚本对 apktool 和 build-tools 都做了
+重试，并且校验结果是否完整（jar 能打开、zip 能通过 `unzip -t`）才留用。
+
 ```bash
 # 单独确认工具链是否正常
 tools/aapt2 version          # 应输出 Android Asset Packaging Tool (aapt) 2.19-...
@@ -120,7 +131,7 @@ dex 里只有两类字符串跟着新包名走：**裸包名**（manifest 里也
 ## 测试
 
 ```bash
-python3 tests/test_rewrite.py
+python3 -m pytest tests/ -q
 ```
 
 覆盖了上面每一类情况，包括幂等性：新包名是旧包名的扩展时（`pkg` → `pkg.clone`），

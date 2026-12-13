@@ -13,10 +13,25 @@ TOOLS="$HERE/tools"
 
 say() { printf '\n==> %s\n' "$*"; }
 
+# Run a command with root rights. Not every machine has sudo -- an arm64
+# phone running Ubuntu under proot often does not -- and a missing sudo
+# would leave the setup half done and looking like it worked.
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null; then
+    sudo "$@"
+  else
+    echo "need root for: $*" >&2
+    exit 1
+  fi
+}
+
 ARCH="$(uname -m)"
 QEMU_PREFIX=/tmp/apk-clone-amd64
 BUILD_TOOLS_VERSION=r34
 BUILD_TOOLS_URL="https://dl.google.com/android/repository/build-tools_${BUILD_TOOLS_VERSION}-linux.zip"
+APKTOOL_VERSION=2.11.1
 
 say "checking the basics"
 for tool in java curl unzip; do
@@ -24,10 +39,45 @@ for tool in java curl unzip; do
 done
 java -version 2>&1 | head -1
 
+# Adding amd64 as a foreign architecture makes apt look for amd64 packages
+# in EVERY configured source. An arm64 phone points at ports.ubuntu.com,
+# and the /ubuntu-ports/ tree there has no amd64 packages at all -- apt
+# then fails with a 404 on every index. So the existing sources have to
+# be pinned to the host architecture, and amd64 gets its own source.
+#
+# This has to happen before the first apt call: once amd64 is a known
+# architecture, every update looks for it everywhere.
+if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+  if ! dpkg --print-foreign-architectures | grep -q amd64; then
+    as_root dpkg --add-architecture amd64
+  fi
+
+  say "pinning the existing sources to $ARCH"
+  for src in /etc/apt/sources.list.d/*.sources; do
+    [ -f "$src" ] || continue
+    grep -q '^Architectures:' "$src" && continue
+    as_root sed -i "s/^Types: deb$/Types: deb\nArchitectures: $ARCH/" "$src"
+  done
+  for src in /etc/apt/sources.list.d/*.list; do
+    [ -f "$src" ] || continue
+    grep -q 'arch=' "$src" && continue
+    as_root sed -i "s/^\(deb .*\)$/\1 arch=$ARCH/" "$src"
+  done
+
+  if [ ! -f /etc/apt/sources.list.d/ubuntu-amd64.sources ]; then
+    as_root tee /etc/apt/sources.list.d/ubuntu-amd64.sources >/dev/null <<'EOF'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: noble noble-updates noble-security
+Components: main universe
+Architectures: amd64
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+  fi
+fi
+
 say "installing the distro packages"
-sudo_apt() {
-  if [ "$(id -u)" -eq 0 ]; then apt-get "$@"; else sudo apt-get "$@"; fi
-}
+sudo_apt() { as_root apt-get "$@"; }
 sudo_apt update -qq
 sudo_apt install -y -qq aapt apksigner zipalign qemu-user-static || true
 
@@ -35,55 +85,81 @@ sudo_apt install -y -qq aapt apksigner zipalign qemu-user-static || true
 sudo_apt install -y -qq openjdk-17-jdk-headless || true
 sudo_apt install -y -qq openjdk-21-jdk-headless || true
 if [ ! -d /usr/share/man/man1 ]; then
-  sudo mkdir -p /usr/share/man/man1
-  sudo dpkg --configure -a || true
+  as_root mkdir -p /usr/share/man/man1
+  as_root dpkg --configure -a || true
 fi
 
 say "installing apktool"
 APKTOOL="$TOOLS/apktool.jar"
 if [ ! -f "$APKTOOL" ]; then
   # Pinned: 2.11.1 is the release this tool was built and tested against.
-  # The "latest" URL moves, and a new apktool may call aapt2 differently.
-  URL="https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool.jar"
-  curl -fsSL "$URL" -o "$APKTOOL" || {
-    echo "could not download apktool.jar; put one at $APKTOOL" >&2
+  # A newer apktool may call aapt2 differently, so the version is not
+  # "latest".
+  #
+  # The asset is named after the version -- there is no plain `apktool.jar`
+  # on the release page.
+  URL="https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+  # GitHub is unreliable over a phone's mobile connection: the transfer
+  # often dies half way through and leaves a truncated jar that java then
+  # refuses to open. Retry, and check the result is a real jar before
+  # keeping it.
+  for attempt in 1 2 3 4 5; do
+    rm -f "$APKTOOL"
+    if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 300 \
+         "$URL" -o "$APKTOOL" \
+       && java -jar "$APKTOOL" --version >/dev/null 2>&1; then
+      break
+    fi
+    echo "    download attempt $attempt failed, retrying" >&2
+    sleep 5
+  done
+  if ! java -jar "$APKTOOL" --version >/dev/null 2>&1; then
+    rm -f "$APKTOOL"
+    echo "could not download a working apktool.jar; put one at $APKTOOL" >&2
     exit 1
-  }
+  fi
 fi
 java -jar "$APKTOOL" --version
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
   say "setting up aapt2 under qemu (arm64 host)"
 
-  if ! dpkg --print-foreign-architectures | grep -q amd64; then
-    sudo dpkg --add-architecture amd64
-  fi
-  if [ ! -f /etc/apt/sources.list.d/ubuntu-amd64.sources ]; then
-    sudo tee /etc/apt/sources.list.d/ubuntu-amd64.sources >/dev/null <<'EOF'
-Types: deb
-URIs: http://archive.ubuntu.com/ubuntu/
-Suites: noble noble-updates
-Components: main universe
-Architectures: amd64
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-EOF
-  fi
-  sudo_apt update -qq
-
   if [ ! -e "$QEMU_PREFIX/lib64/ld-linux-x86-64.so.2" ]; then
     say "unpacking the amd64 runtime libraries"
     tmp="$(mktemp -d)"
-    (cd "$tmp" && apt-get download libc6:amd64 libgcc-s1:amd64)
+    # The download has to ask for the amd64 packages explicitly: apt would
+    # otherwise pick the host's own architecture.
+    (cd "$tmp" && apt-get download -o APT::Architecture=amd64 \
+        -o APT::Architectures::=amd64 libc6:amd64 libgcc-s1:amd64)
     for deb in "$tmp"/*.deb; do dpkg-deb -x "$deb" "$QEMU_PREFIX"; done
     rm -rf "$tmp"
     mkdir -p "$QEMU_PREFIX/lib64"
     ln -sf ../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
       "$QEMU_PREFIX/lib64/ld-linux-x86-64.so.2"
   fi
-
   say "downloading build-tools $BUILD_TOOLS_VERSION"
   mkdir -p "$TOOLS"
   zip="$TOOLS/build-tools.zip"
-  [ -f "$zip" ] || curl -fsSL "$BUILD_TOOLS_URL" -o "$zip"
+  # The zip is over a hundred megabytes; on a phone connection it often
+  # needs a few tries. A truncated zip is worse than none: unzip fails
+  # halfway through and leaves a half-extracted directory behind.
+  if [ ! -f "$zip" ] || ! unzip -tq "$zip" >/dev/null 2>&1; then
+    rm -f "$zip"
+    for attempt in 1 2 3 4 5; do
+      rm -f "$zip"
+      if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
+           "$BUILD_TOOLS_URL" -o "$zip" \
+         && unzip -tq "$zip" >/dev/null 2>&1; then
+        break
+      fi
+      echo "    download attempt $attempt failed, retrying" >&2
+      sleep 5
+    done
+    if ! unzip -tq "$zip" >/dev/null 2>&1; then
+      rm -f "$zip"
+      echo "could not download a valid build-tools zip" >&2
+      exit 1
+    fi
+  fi
   if [ ! -x "$TOOLS/android-r34/aapt2" ]; then
     rm -rf "$TOOLS/android-r34"
     unzip -q "$zip" -d "$TOOLS/build-tools-tmp"
@@ -125,19 +201,28 @@ EOF
   # apktool calls the aapt2 it carries inside its own jar. That copy is
   # x86_64, so on arm64 the build dies with "could not exec". Swap it for
   # the wrapper above.
-  if [ ! -f "$APKTOOL.arm64" ]; then
-    tmpjar="$(mktemp -d)"
-    (cd "$tmpjar" && unzip -q "$APKTOOL")
-    if [ ! -d "$tmpjar/prebuilt/linux" ]; then
-      mkdir -p "$tmpjar/prebuilt/linux"
-    fi
-    cp "$TOOLS/aapt2" "$tmpjar/prebuilt/linux/aapt2"
-    cp "$TOOLS/aapt2" "$tmpjar/prebuilt/linux/aapt2_64"
-    chmod +x "$tmpjar/prebuilt/linux/aapt2" "$tmpjar/prebuilt/linux/aapt2_64"
-    (cd "$tmpjar" && zip -qr "$APKTOOL.arm64" .)
-    rm -rf "$tmpjar"
-    mv "$APKTOOL.arm64" "$APKTOOL"
-  fi
+  #
+  # The check has to look inside the jar: re-running the script on an
+  # already-patched jar would unpack the wrapper and put it back, which
+  # works but wastes a few hundred megabytes of copying.
+  patched="$(unzip -p "$APKTOOL" prebuilt/linux/aapt2 2>/dev/null || true)"
+  case "$patched" in
+    *APK_CLONE_AAPT2*|*qemu-x86_64-static*)
+      echo "    apktool already uses the wrapper" ;;
+    *)
+      tmpjar="$(mktemp -d)"
+      (cd "$tmpjar" && unzip -q "$APKTOOL")
+      if [ ! -d "$tmpjar/prebuilt/linux" ]; then
+        mkdir -p "$tmpjar/prebuilt/linux"
+      fi
+      cp "$TOOLS/aapt2" "$tmpjar/prebuilt/linux/aapt2"
+      cp "$TOOLS/aapt2" "$tmpjar/prebuilt/linux/aapt2_64"
+      chmod +x "$tmpjar/prebuilt/linux/aapt2" "$tmpjar/prebuilt/linux/aapt2_64"
+      (cd "$tmpjar" && zip -qr "$APKTOOL.new" .)
+      rm -rf "$tmpjar"
+      mv "$APKTOOL.new" "$APKTOOL"
+      echo "    patched $APKTOOL" ;;
+  esac
   java -jar "$APKTOOL" --version
 else
   say "aapt2: copying the distro one"
