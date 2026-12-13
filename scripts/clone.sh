@@ -67,6 +67,15 @@ python3 "$TOOLS/rename_package.py" \
   --apk "$APK" --out "$WORK/unsigned.apk" --new-id "$NEW_ID" \
   --aapt2 "$AAPT2" --apktool "$APKTOOL" --work "$WORK/build"
 
+echo "==> checking that the components still resolve"
+# The rewrite leaves the app's classes alone, so the manifest has to keep
+# pointing at them. If it does not, the app dies on launch and no build
+# error says so.
+python3 "$TOOLS/check_components.py" "$WORK/build/decoded" || {
+  echo "the manifest points at classes that are not there; refusing to continue" >&2
+  exit 1
+}
+
 echo "==> setting the app label to $NAME"
 python3 "$TOOLS/set_label.py" \
   --apk "$WORK/unsigned.apk" --out "$WORK/labeled.apk" --label "$NAME" \

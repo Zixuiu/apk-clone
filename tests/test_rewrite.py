@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
 
+import check_components  # noqa: E402
 from rename_package import (  # noqa: E402
     fix_illegal_resource_names,
     replace_package_id,
@@ -115,6 +116,77 @@ class TestSmaliRewrite(unittest.TestCase):
         self.assertIn('# io.github.ccch1mneyyy.dsh_app', out)
 
 
+class TestComponentClassNames(unittest.TestCase):
+    """Component class names must NOT follow the new package id.
+
+    The classes live in the app's *namespace*, which the rewrite leaves
+    alone -- the same way the upstream `--side` build works: the namespace
+    stays, the applicationId gets a suffix.
+
+    apktool expands the relative names the manifest uses (`.MainActivity`)
+    into fully qualified ones (`pkg.MainActivity`) when it decodes. Those
+    must keep pointing at the unchanged class, or the app cannot find a
+    single one of its own activities and dies on launch.
+    """
+
+    def test_activity_class_name_is_left_alone(self):
+        text = f'<activity android:name="{OLD}.MainActivity" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 0)
+        self.assertIn(f'{OLD}.MainActivity', out)
+
+    def test_nested_component_class_name_is_left_alone(self):
+        text = f'<service android:name="{OLD}.phone.background.PrivilegedKeepJob$Receiver" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 0)
+        self.assertIn(f'{OLD}.phone.background.PrivilegedKeepJob$Receiver', out)
+
+    def test_target_activity_is_left_alone(self):
+        text = f'<activity-alias android:targetActivity="{OLD}.share.ShareActivity" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 0)
+        self.assertIn(f'{OLD}.share.ShareActivity', out)
+
+    def test_permission_name_follows_the_package(self):
+        """A permission is an identity, not a class. It must be unique."""
+        text = f'<permission android:name="{OLD}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'{NEW}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION', out)
+
+    def test_intent_action_follows_the_package(self):
+        text = f'<action android:name="{OLD}.PHONE_ADB_PAIR_CODE" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'{NEW}.PHONE_ADB_PAIR_CODE', out)
+
+    def test_authority_follows_the_package(self):
+        """Providers are addressed by authority; it must be unique."""
+        text = f'<provider android:authorities="{OLD}.files" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'{NEW}.files', out)
+
+    def test_task_affinity_follows_the_package(self):
+        text = f'<activity android:taskAffinity="{OLD}" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'taskAffinity="{NEW}"', out)
+
+    def test_manifest_package_follows_the_package(self):
+        text = f'<manifest package="{OLD}">'
+        out, hits = replace_package_id(text, OLD, NEW, context='manifest')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'package="{NEW}"', out)
+
+    def test_resource_xml_keeps_rewriting_everything(self):
+        """Outside the manifest there are no class names to protect."""
+        text = f'<x targetPackage="{OLD}.MainActivity" />'
+        out, hits = replace_package_id(text, OLD, NEW, context='resource')
+        self.assertEqual(hits, 1)
+        self.assertIn(f'targetPackage="{NEW}.MainActivity"', out)
+
+
 class TestTreeRewrite(unittest.TestCase):
     def test_manifest_and_resources_are_rewritten(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,6 +261,54 @@ class TestIllegalResourceNames(unittest.TestCase):
             renamed = fix_illegal_resource_names(root)
             self.assertEqual(renamed, [])
             self.assertTrue((drawable / 'ic_launcher.xml').exists())
+
+
+class TestComponentChecker(unittest.TestCase):
+    """The checker has to tell a good manifest from a broken one."""
+
+    def _tree(self, tmp: str, manifest: str, classes: list[str]) -> Path:
+        root = Path(tmp)
+        (root / 'smali' / 'pkg').mkdir(parents=True)
+        (root / 'AndroidManifest.xml').write_text(manifest)
+        for name in classes:
+            path = root / 'smali' / (name.replace('.', '/') + '.smali')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                f'.class public final L{name.replace(".", "/")};\n'
+                '.super Ljava/lang/Object;\n')
+        return root
+
+    def test_a_matching_manifest_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(
+                tmp,
+                f'<manifest package="{NEW}">'
+                f'<activity android:name="{OLD}.MainActivity" />'
+                '</manifest>',
+                [f'{OLD}.MainActivity'])
+            self.assertEqual(check_components.main_for(root), 0)
+
+    def test_a_manifest_pointing_at_a_missing_class_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(
+                tmp,
+                f'<manifest package="{NEW}">'
+                f'<activity android:name="{NEW}.MainActivity" />'
+                '</manifest>',
+                [f'{OLD}.MainActivity'])
+            self.assertEqual(check_components.main_for(root), 1)
+
+    def test_an_activity_alias_is_checked_by_its_target(self):
+        """An alias names no class of its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(
+                tmp,
+                f'<manifest package="{NEW}">'
+                f'<activity-alias android:name="{OLD}.LauncherInk" '
+                f'android:targetActivity="{OLD}.MainActivity" />'
+                '</manifest>',
+                [f'{OLD}.MainActivity'])
+            self.assertEqual(check_components.main_for(root), 0)
 
 
 if __name__ == '__main__':

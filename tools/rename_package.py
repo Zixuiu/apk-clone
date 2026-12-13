@@ -35,6 +35,19 @@ ILLEGAL_RES_NAME = re.compile(r'^\$')
 # A package id: at least two dot-separated segments, each starting with a letter.
 PKG_ID = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')
 
+# Manifest elements whose android:name names a class the app implements. The
+# class lives in the app's namespace, which the rewrite leaves alone -- the
+# same way the upstream `--side` build works, where the namespace stays and
+# only the applicationId gets a suffix.
+#
+# These are deliberately not listed: `permission`, `uses-permission` and
+# `action` also use android:name, but they name identities, not classes, and
+# the copy needs its own.
+CLASS_ELEMENTS = frozenset({
+    'activity', 'activity-alias', 'service', 'receiver', 'provider',
+    'application', 'instrumentation', 'activity-provider',
+})
+
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
@@ -123,13 +136,60 @@ def rewrite_smali_text(text: str, old: str, new: str) -> tuple[str, int]:
     return out, hits
 
 
-def replace_package_id(text: str, old: str, new: str) -> tuple[str, int]:
+def replace_package_id(text: str, old: str, new: str,
+                       context: str = 'resource') -> tuple[str, int]:
     """Replace the package id wherever it stands alone in XML text.
 
     Uses the same token rule as the smali rewrite, so both halves of the APK
     agree on what counts as the package id.
+
+    `context` is 'manifest' or 'resource'. It matters only for the manifest:
+    there, a component's class name must keep pointing at the unchanged
+    class, while everything that names an identity (a permission, an intent
+    action, a provider authority) has to follow the new package or the two
+    copies would fight over the same names.
     """
-    return _package_id_pattern(old, new).subn(new, text)
+    if context != 'manifest':
+        return _package_id_pattern(old, new).subn(new, text)
+
+    # In the manifest, `android:name` may hold either a class or an identity,
+    # and the element decides which. A component element names a class the
+    # app implements, so it stays in the app's namespace -- the same way the
+    # upstream `--side` build works, where the namespace stays and only the
+    # applicationId gets a suffix. Rewriting it would point the manifest at
+    # a class that does not exist, and the app would die on launch.
+    #
+    # Everything else -- a permission, an intent action, a provider
+    # authority -- is an identity, and the copy needs one of its own.
+    hits = 0
+    out_parts: list[str] = []
+    pos = 0
+
+    for tag_match in re.finditer(r'<[\w.-]+\b[^>]*?>', text):
+        tag = tag_match.group(0)
+        element = re.match(r'<([\w.-]+)', tag).group(1)
+
+        def rewrite_attr(m: re.Match[str]) -> str:
+            nonlocal hits
+            attribute = m.group('attribute')
+            value = m.group('value')
+            if attribute in ('name', 'targetActivity') and element in CLASS_ELEMENTS:
+                return m.group(0)
+            hits += 1
+            return f'{m.group("head")}{new}{value}"'
+
+        new_tag = re.sub(
+            r'(?P<head>\s(?:android:)?(?P<attribute>'
+            r'package|name|authorities|targetActivity|taskAffinity)=")'
+            + re.escape(old) + r'(?P<value>[^"]*)"',
+            rewrite_attr, tag)
+
+        out_parts.append(text[pos:tag_match.start()])
+        out_parts.append(new_tag)
+        pos = tag_match.end()
+
+    out_parts.append(text[pos:])
+    return ''.join(out_parts), hits
 
 
 def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
@@ -139,7 +199,7 @@ def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
     manifest = root / 'AndroidManifest.xml'
     if manifest.exists():
         text = manifest.read_text()
-        out, hits = replace_package_id(text, old, new)
+        out, hits = replace_package_id(text, old, new, context='manifest')
         if hits:
             counts['AndroidManifest.xml'] = hits
             manifest.write_text(out)
@@ -150,7 +210,7 @@ def rewrite_package_id(root: Path, old: str, new: str) -> dict[str, int]:
             text = path.read_text()
             if old not in text:
                 continue
-            out, hits = replace_package_id(text, old, new)
+            out, hits = replace_package_id(text, old, new, context='resource')
             if hits:
                 counts[str(path.relative_to(root))] = hits
                 path.write_text(out)

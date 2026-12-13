@@ -76,6 +76,7 @@ APK_CLONE_AAPT2=/path/to/aapt2 APK_CLONE_QEMU_PREFIX=/path/to/amd64-root tools/a
 |------|------|
 | `tools/rename_package.py` | 换包名：清单、资源、dex 里的字符串常量 |
 | `tools/check_clonable.py` | 静态检查这 App 有没有自校验 |
+| `tools/check_components.py` | 查 manifest 里的组件是否都还能找到对应的类 |
 | `tools/set_label.py` | 改桌面图标下的名字 |
 | `tools/aapt2` | arm64 上用 qemu 跑 build-tools aapt2 的包装器 |
 | `scripts/clone.sh` | 串起全流程：改包名 → 改名 → 对齐 → 签名 |
@@ -94,11 +95,21 @@ APK_CLONE_AAPT2=/path/to/aapt2 APK_CLONE_QEMU_PREFIX=/path/to/amd64-root tools/a
 
 **2. 不要改的**
 
+- **组件的类名**（`pkg.MainActivity`）。类住在 App 的 *namespace* 里，而 namespace 不改 ——
+  这正是上游 `--side` 构建的做法：namespace 保持不变，只给 applicationId 加后缀。
+  apktool 解包时会把 manifest 里的相对写法（`.MainActivity`）展开成全限定名，改了它，
+  manifest 就指向一个不存在的类，App 启动即崩，而且**构建不会报错**。
+  `tools/check_components.py` 专门查这一条。
 - **MethodChannel 名**（`pkg/channel`）。Dart 的 AOT 快照（`libapp.so`）里也有这个
   字符串，改了就破坏快照内部偏移。两边必须一致，所以 native 侧保持原名。
   MethodChannel 是进程内字符串，两个 App 同名不冲突。
 - **类描述符**（`Lcom/foo/Bar;`）。类名不改 —— 改了会让所有引用它的代码失效，
   而这本来就没必要。
+
+**3. 身份类要改的**
+
+权限名、intent action、provider 的 authority、taskAffinity —— 这些是身份，不是类。
+两个副本得各用各的，否则会互相抢。
 
 **3. 编译期就会炸的**
 
