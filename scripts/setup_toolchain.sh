@@ -91,10 +91,25 @@ EOF
     rm -rf "$TOOLS/build-tools-tmp"
   fi
 
+  # Also keep a copy under a fixed prefix outside the checkout. The wrapper
+  # inside apktool.jar is extracted to a temporary directory before it runs,
+  # so it cannot rely on the checkout layout and needs a stable path.
+  PREFIX="${HOME:-/root}/.dsh/apk-clone"
+  mkdir -p "$PREFIX"
+  if [ ! -x "$PREFIX/android-r34/aapt2" ]; then
+    rm -rf "$PREFIX/android-r34"
+    cp -r "$TOOLS/android-r34" "$PREFIX/android-r34"
+  fi
+
   AAPT2_BIN="$TOOLS/android-r34/aapt2"
-  # The wrapper is copied inside apktool.jar too, so the paths must be
-  # absolute: apktool extracts it to a temporary directory before running it.
-  cat > "$TOOLS/aapt2" <<EOF
+  # The wrapper is copied inside apktool.jar too, and apktool extracts it to
+  # a temporary directory before running it. So the wrapper has to find
+  # aapt2 by absolute path, not by looking next to itself.
+  #
+  # tools/aapt2 is the portable wrapper and is not regenerated here: it is
+  # part of the repository and knows how to look aapt2 up in several places.
+  if [ ! -x "$TOOLS/aapt2" ]; then
+    cat > "$TOOLS/aapt2" <<EOF
 #!/bin/bash
 # Google build-tools aapt2 is x86_64; this machine is arm64. Run it under
 # qemu-user with the amd64 runtime unpacked separately.
@@ -102,7 +117,8 @@ exec env QEMU_LD_PREFIX="\${APK_CLONE_QEMU_PREFIX:-$QEMU_PREFIX}" \\
   qemu-x86_64-static \\
   "$AAPT2_BIN" "\$@"
 EOF
-  chmod +x "$TOOLS/aapt2"
+    chmod +x "$TOOLS/aapt2"
+  fi
   echo "aapt2 wrapper: $TOOLS/aapt2"
 
   say "teaching apktool to use the wrapper"

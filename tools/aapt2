@@ -1,0 +1,45 @@
+#!/bin/bash
+# Run aapt2 on an arm64 machine.
+#
+# The aapt2 that ships inside apktool is an x86_64 binary and will not run
+# here. The aapt2 in the distro repositories is too old: it rejects
+# --no-compile-sdk-metadata and cannot read a modern framework's arsc.
+#
+# What works is Google's build-tools aapt2 (x86_64) running under
+# qemu-user-static with the amd64 runtime libraries unpacked separately.
+# scripts/setup_toolchain.sh puts both in place; this wrapper runs it.
+#
+# The same wrapper is copied inside apktool.jar, where apktool extracts it to
+# a temporary directory before running it. That is why the aapt2 binary is
+# looked up in several places instead of next to this script only.
+#
+# APK_CLONE_AAPT2 and APK_CLONE_QEMU_PREFIX override the search if your
+# layout differs.
+set -u
+
+QEMU_PREFIX="${APK_CLONE_QEMU_PREFIX:-/tmp/apk-clone-amd64}"
+
+find_aapt2() {
+  if [ -n "${APK_CLONE_AAPT2:-}" ] && [ -x "$APK_CLONE_AAPT2" ]; then
+    echo "$APK_CLONE_AAPT2"; return 0
+  fi
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for candidate in \
+    "$here/android-r34/aapt2" \
+    "$here/../android-r34/aapt2" \
+    "$here/../tools/android-r34/aapt2" \
+    "$here/../../tools/android-r34/aapt2" \
+    "${HOME:-/root}/.dsh/apk-clone/android-r34/aapt2" \
+    /opt/apk-clone/android-r34/aapt2; do
+    if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
+  done
+  return 1
+}
+
+AAPT2_BIN="$(find_aapt2)" || {
+  echo "apk-clone: cannot find aapt2 -- run scripts/setup_toolchain.sh first" >&2
+  exit 1
+}
+
+exec env QEMU_LD_PREFIX="$QEMU_PREFIX" qemu-x86_64-static "$AAPT2_BIN" "$@"

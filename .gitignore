@@ -7,7 +7,6 @@ work/
 
 # Toolchain binaries fetched by scripts/setup_toolchain.sh
 tools/apktool.jar
-tools/aapt2
 tools/android-*/
 tools/build-tools.zip
 
