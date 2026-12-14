@@ -178,6 +178,75 @@ class TestMakeCloneStopsEarlyWhenTheToolchainIsBroken(unittest.TestCase):
             self.assertIn('toolchain', output.lower())
 
 
+class TestTheOutputFileIsNamedAfterTheApp(unittest.TestCase):
+    """The file should be one a person can recognise.
+
+    The name of the APK on the device is no help -- exported apps are
+    called things like app39.apk -- and repeating the package id in it
+    makes it longer than it needs to be.
+    """
+
+    def test_clone_accepts_a_file_name(self):
+        text = (ROOT / 'scripts' / 'clone.sh').read_text()
+        self.assertIn('--file', text)
+
+    def test_make_clone_passes_a_file_name(self):
+        text = (ROOT / 'scripts' / 'make_clone.sh').read_text()
+        self.assertIn('--file', text)
+
+    def test_the_name_is_built_from_the_icon_name(self):
+        """The name under the icon is what the person knows the app by."""
+        text = (ROOT / 'scripts' / 'make_clone.sh').read_text()
+        self.assertIn('ICON_NAME', text)
+
+
+class TestTheClonesAreNotClonedAgain(unittest.TestCase):
+    """The folder the clones go in sits inside the folder that is searched.
+
+    Without care, the tool finds the clone it made last time and offers
+    to clone that again -- and the clone of a clone.
+    """
+
+    def test_the_output_folder_is_skipped_when_searching(self):
+        text = (ROOT / 'tools' / 'find_apk.py').read_text()
+        self.assertIn('OUTPUT_DIR', text)
+
+    def test_the_output_folder_is_not_listed(self):
+        """The clone made last time is not a candidate for the next one."""
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import find_apk
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / 'apk-clone'
+            out.mkdir()
+            (out / 'clone.apk').write_bytes(b'PK\x03\x04')
+            (root / 'other.apk').write_bytes(b'PK\x03\x04')
+            old = find_apk.OUTPUT_DIR
+            find_apk.OUTPUT_DIR = str(out)
+            try:
+                found = list(find_apk.iter_apks([str(root)]))
+            finally:
+                find_apk.OUTPUT_DIR = old
+            names = [p.name for p in found]
+            self.assertEqual(names, ['other.apk'])
+
+
+class TestTheOutputFileIsNamedAfterTheApp(unittest.TestCase):
+
+    def test_clone_accepts_a_file_name(self):
+        text = (ROOT / 'scripts' / 'clone.sh').read_text()
+        self.assertIn('--file', text)
+
+    def test_make_clone_passes_a_file_name(self):
+        text = (ROOT / 'scripts' / 'make_clone.sh').read_text()
+        self.assertIn('--file', text)
+
+    def test_the_name_is_built_from_the_icon_name(self):
+        """The name under the icon is what the person knows the app by."""
+        text = (ROOT / 'scripts' / 'make_clone.sh').read_text()
+        self.assertIn('ICON_NAME', text)
+
+
 class TestTheToolchainIsCachedOutsideTheCheckout(unittest.TestCase):
     """A fresh checkout should not have to download 140MB again.
 

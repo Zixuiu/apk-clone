@@ -143,5 +143,20 @@ done
 echo "    clone package:   $NEW_PKG"
 
 # ----------------------------------------------------------------- build
+# The name of the file on the phone. The name of the APK on the device is
+# no help -- exported apps are called things like app39.apk -- so the name
+# under the app's icon is used instead. That is the name the person knows
+# the app by, and it is the one they will recognise in the file manager.
+ICON_NAME="$(python3 "$TOOLS/find_apk.py" --list 2>/dev/null \
+  | awk -F'\t' -v p="$ORIG_PKG" '$2 == p {print $3; exit}')"
+[[ -n "$ICON_NAME" ]] || ICON_NAME="$APP_NAME"
+[[ -n "$ICON_NAME" ]] || ICON_NAME="$ORIG_PKG"
+
+# The file name has to work as a file name: no slashes, and nothing that
+# a file manager would treat as something else.
+ICON_NAME="$(printf '%s' "$ICON_NAME" | tr '/\n\t' '___' | tr -d '\000' | cut -c1-60)"
+FILE_NAME="${ICON_NAME}分身-${NEW_PKG##*.}.apk"
+
 exec "$HERE/scripts/clone.sh" \
-  --apk "$APK" --name "$LABEL" --id "$NEW_PKG" --out "$OUT_DIR" --ks "$KS"
+  --apk "$APK" --name "$LABEL" --id "$NEW_PKG" --out "$OUT_DIR" \
+  --ks "$KS" --file "$FILE_NAME"

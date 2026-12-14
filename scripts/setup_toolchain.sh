@@ -167,7 +167,7 @@ if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
     # actually used and the zip is a hundred megabytes of nothing else.
     if [ -x "$APK_CLONE_CACHE/android-r34/aapt2" ]; then
       rm -rf "$TOOLS/android-r34"
-      cp -r "$APK_CLONE_CACHE/android-r34" "$TOOLS/android-r34"
+      cp -a "$APK_CLONE_CACHE/android-r34" "$TOOLS/android-r34"
       echo "    took build-tools from the cache"
     else
       if [ ! -f "$zip" ] || ! unzip -tq "$zip" >/dev/null 2>&1; then
@@ -194,7 +194,7 @@ if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
       rm -rf "$TOOLS/build-tools-tmp"
       rm -f "$zip"
       rm -rf "$APK_CLONE_CACHE/android-r34"
-      cp -r "$TOOLS/android-r34" "$APK_CLONE_CACHE/android-r34"
+      cp -a "$TOOLS/android-r34" "$APK_CLONE_CACHE/android-r34"
     fi
   fi
   if [ ! -x "$TOOLS/android-r34/aapt2" ]; then
@@ -211,7 +211,7 @@ if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
   mkdir -p "$PREFIX"
   if [ ! -x "$PREFIX/android-r34/aapt2" ]; then
     rm -rf "$PREFIX/android-r34"
-    cp -r "$TOOLS/android-r34" "$PREFIX/android-r34"
+    cp -a "$TOOLS/android-r34" "$PREFIX/android-r34"
   fi
 
   AAPT2_BIN="$TOOLS/android-r34/aapt2"

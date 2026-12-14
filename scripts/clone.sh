@@ -10,7 +10,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="$HERE/tools"
 
-APK=""; NAME=""; NEW_ID=""; OUT_DIR=""; WORK=""
+APK=""; NAME=""; NEW_ID=""; OUT_DIR=""; WORK=""; FILE_NAME=""
 KEYSTORE="$HOME/.dsh/apk-clone/clone.jks"; KS_PASS="${APK_CLONE_KS_PASS:-apkclone}"
 KEEP_WORK=0
 
@@ -33,6 +33,7 @@ Usage: clone.sh --apk <file.apk> --name "<label>" --id <new.package.id>
   --id     new application id (must differ from the source)
   --out    output directory (default: /sdcard/Download/apk-clone on a phone,
            ./out elsewhere)
+  --file   name of the output file (default: derived from the source name)
   --work   work directory (default: a temp dir next to the output)
   --ks     keystore path (default: ~/.dsh/apk-clone/clone.jks)
   --keep   keep the work directory
@@ -45,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --name) NAME="$2"; shift 2 ;;
     --id) NEW_ID="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
+    --file) FILE_NAME="$2"; shift 2 ;;
     --work) WORK="$2"; shift 2 ;;
     --ks) KEYSTORE="$2"; shift 2 ;;
     --keep) KEEP_WORK=1; shift ;;
@@ -107,7 +109,16 @@ fi
 apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --ks-key-alias apkclone --out "$WORK/signed.apk" "$WORK/aligned.apk"
 
-FINAL="$OUT_DIR/$(basename "${APK%.*}")-$(basename "$NEW_ID").apk"
+# The name of the file on the phone. The name of the source APK is no
+# help -- exported apps are called things like app39.apk -- and repeating
+# the package id in it makes it longer than it needs to be. So the caller
+# can pass the name under the app's icon, and that is what shows up here.
+if [[ -n "$FILE_NAME" ]]; then
+  FINAL="$OUT_DIR/$FILE_NAME"
+  [[ "$FINAL" == *.apk ]] || FINAL="$FINAL.apk"
+else
+  FINAL="$OUT_DIR/$(basename "${APK%.*}")-$(basename "$NEW_ID").apk"
+fi
 cp "$WORK/signed.apk" "$FINAL"
 
 cat <<EOF

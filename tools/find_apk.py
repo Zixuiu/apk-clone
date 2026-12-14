@@ -38,6 +38,11 @@ DEFAULT_ROOTS = [
     "/sdcard/Apk",
 ]
 
+# The folder the clones are written to. It sits inside one of the roots
+# above, so without this the tool finds the clones it made last time and
+# offers to clone those again.
+OUTPUT_DIR = os.environ.get("APK_CLONE_OUT_DIR", "/sdcard/Download/apk-clone")
+
 # Skip the noisy corners: a phone's storage has tens of thousands of small
 # files and walking all of it for one APK takes minutes.
 SKIP_DIRS = {
@@ -73,6 +78,11 @@ def iter_apks(roots: list[str]):
         if not root_path.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(root_path):
+            # The clones this tool made are not candidates for being
+            # cloned again.
+            if Path(dirpath).resolve() == Path(OUTPUT_DIR).resolve():
+                dirnames[:] = []
+                continue
             depth = len(Path(dirpath).relative_to(root_path).parts)
             if depth >= MAX_DEPTH:
                 dirnames[:] = []
