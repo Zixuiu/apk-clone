@@ -5,6 +5,7 @@
 #   scripts/make_clone.sh --name "夸克" --label "夸克分身"
 #   scripts/make_clone.sh --package com.example.app
 #   scripts/make_clone.sh --apk /path/to/app.apk
+#   scripts/make_clone.sh --apk /path/to/app.apk --id com.example.myclone
 #
 # The point is that one question -- which app -- is all the caller has to
 # answer. Everything else (finding the APK, picking a package id that does
@@ -15,7 +16,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS="$HERE/tools"
 
-APP_NAME=""; PKG=""; APK=""; LABEL=""; OUT_DIR=""
+APP_NAME=""; PKG=""; APK=""; LABEL=""; OUT_DIR=""; NEW_ID=""; REPLACE=""
 KS="$HOME/.dsh/apk-clone/clone.jks"
 
 usage() {
@@ -23,9 +24,12 @@ usage() {
 Usage: make_clone.sh (--name <app name> | --package <package id> | --apk <file>)
 
   --name      the name under the app's icon, e.g. "夸克"
-  --package   the package id, e.g. com.example.app
+  --package   the package id of the app to clone, e.g. com.example.app
   --apk       a specific APK file to use instead of searching for one
   --label     the label for the clone (default: "<name>分身")
+  --id        the package id for the clone (default: "<original>.clone")
+  --replace   allow an id that is already on the device -- for upgrading a
+              clone that is already installed
   --out       output directory (default: /sdcard/Download/apk-clone)
 EOF
 }
@@ -36,6 +40,8 @@ while [[ $# -gt 0 ]]; do
     --package) PKG="$2"; shift 2 ;;
     --apk) APK="$2"; shift 2 ;;
     --label) LABEL="$2"; shift 2 ;;
+    --id) NEW_ID="$2"; shift 2 ;;
+    --replace) REPLACE="1"; shift ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --ks) KS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -129,17 +135,35 @@ if [[ -z "$ORIG_PKG" ]]; then
 fi
 echo "    original package: $ORIG_PKG"
 
-# The new id has to differ from the original, and it must not already be
-# taken by something on the device -- two apps cannot share a package id.
-NEW_PKG="${ORIG_PKG}.clone"
-n=2
-while true; do
+if [[ -n "$NEW_ID" ]]; then
+  NEW_PKG="$NEW_ID"
+  [[ "$NEW_PKG" == "$ORIG_PKG" ]] && {
+    echo >&2
+    echo "the clone needs a package id of its own -- it cannot be" >&2
+    echo "'$ORIG_PKG', because that is the original app's id." >&2
+    exit 1
+  }
   clash="$(python3 "$TOOLS/find_apk.py" --package "$NEW_PKG" 2>/dev/null || true)"
-  [[ -z "$clash" ]] && break
-  NEW_PKG="${ORIG_PKG}.clone${n}"
-  n=$((n + 1))
-  [[ $n -gt 50 ]] && { echo "could not find a free package id" >&2; exit 1; }
-done
+  if [[ -n "$clash" && -z "$REPLACE" ]]; then
+    echo >&2
+    echo "the package id '$NEW_PKG' is already taken by another app on this" >&2
+    echo "device. Two apps cannot share a package id -- pick another one." >&2
+    exit 1
+  fi
+  [[ -n "$clash" ]] && echo "    replacing the clone with package id '$NEW_PKG'"
+else
+  # The new id has to differ from the original, and it must not already be
+  # taken by something on the device -- two apps cannot share a package id.
+  NEW_PKG="${ORIG_PKG}.clone"
+  n=2
+  while true; do
+    clash="$(python3 "$TOOLS/find_apk.py" --package "$NEW_PKG" 2>/dev/null || true)"
+    [[ -z "$clash" ]] && break
+    NEW_PKG="${ORIG_PKG}.clone${n}"
+    n=$((n + 1))
+    [[ $n -gt 50 ]] && { echo "could not find a free package id" >&2; exit 1; }
+  done
+fi
 echo "    clone package:   $NEW_PKG"
 
 # ----------------------------------------------------------------- build
@@ -155,7 +179,16 @@ ICON_NAME="$(python3 "$TOOLS/find_apk.py" --list 2>/dev/null \
 # The file name has to work as a file name: no slashes, and nothing that
 # a file manager would treat as something else.
 ICON_NAME="$(printf '%s' "$ICON_NAME" | tr '/\n\t' '___' | tr -d '\000' | cut -c1-60)"
-FILE_NAME="${ICON_NAME}分身-${NEW_PKG##*.}.apk"
+FILE_NAME="${ICON_NAME}分身.apk"
+
+# If that name is taken by an older clone, add a number rather than
+# overwriting it -- the previous one may still be installed.
+n=2
+while [[ -e "$OUT_DIR/$FILE_NAME" ]]; do
+  FILE_NAME="${ICON_NAME}分身-$n.apk"
+  n=$((n + 1))
+  [[ $n -gt 50 ]] && { echo "could not find a free file name" >&2; exit 1; }
+done
 
 exec "$HERE/scripts/clone.sh" \
   --apk "$APK" --name "$LABEL" --id "$NEW_PKG" --out "$OUT_DIR" \
